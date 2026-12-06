@@ -4539,6 +4539,10 @@ where
                 signing_update.publish();
                 self.finalize_closed_retryable_tlc_operations(myself, state)
                     .await;
+                if force && state.is_waiting_onchain_settlement() {
+                    self.settle_onchain_fulfilled_tlcs(state).await;
+                    self.fail_onchain_excluded_tlcs(state);
+                }
                 debug_event!(self.network, "ChannelClosed");
                 if !state.has_pending_tlc_delivery()
                     && matches!(
@@ -4730,6 +4734,7 @@ where
                 if state.is_onchain_settlement_confirmed() {
                     self.finalize_onchain_settlement(myself, state).await?;
                 } else {
+                    self.settle_onchain_fulfilled_tlcs(state).await;
                     self.fail_onchain_excluded_tlcs(state);
                 }
             }
