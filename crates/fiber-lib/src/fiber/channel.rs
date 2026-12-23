@@ -1389,6 +1389,10 @@ where
                         TlcStatus::Inbound(InboundTlcStatus::RemoveAckConfirmed)
                             | TlcStatus::Outbound(OutboundTlcStatus::RemoveAckConfirmed)
                     )
+                    && (!inbound
+                        || tlc
+                            .applied_flags
+                            .contains(AppliedFlags::LOCAL_REMOVE_COMMITTED))
                     && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
             })
             .map(|tlc| tlc.tlc_id)
@@ -3900,17 +3904,28 @@ where
         let mut persisted_any = false;
         for tlc in collect_onchain_received_timeout_settled_tlcs(state, &self.store) {
             let tlc_id = TLCId::Received(tlc.tlc_id);
+            let timeout_reason = || {
+                RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
+                    TlcErr::new(TlcErrorCode::ExpiryTooSoon),
+                    &NO_SHARED_SECRET,
+                ))
+            };
             let payment_hash = if state
                 .tlc_state
                 .get(&tlc_id)
                 .is_some_and(|existing| existing.removed_reason.is_none())
             {
-                let reason = RemoveTlcReason::RemoveTlcFail(TlcErrPacket::new(
-                    TlcErr::new(TlcErrorCode::ExpiryTooSoon),
-                    &NO_SHARED_SECRET,
-                ));
-                state.tlc_state.set_received_tlc_removed(tlc.tlc_id, reason)
-            } else if let Some(existing) = state.tlc_state.get(&tlc_id) {
+                state
+                    .tlc_state
+                    .set_received_tlc_removed(tlc.tlc_id, timeout_reason())
+            } else if let Some(existing) = state.tlc_state.get_mut(&tlc_id) {
+                if matches!(
+                    existing.removed_reason,
+                    Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                ) {
+                    // On-chain timeout is authoritative over an uncommitted off-chain fulfill.
+                    existing.removed_reason = Some(timeout_reason());
+                }
                 existing.payment_hash
             } else {
                 continue;
@@ -7342,11 +7357,21 @@ impl ChannelActorState {
     /// Return this exact received TLC's authorized, still-unconfirmed claim preimage.
     /// A global same-hash preimage cannot establish the outcome of a forwarding attempt.
     fn pending_received_tlc_claim_preimage(&self, tlc: &TlcInfo) -> Option<Hash256> {
-        if tlc.removed_confirmed_at.is_some()
-            || !matches!(
-                tlc.status,
-                TlcStatus::Inbound(InboundTlcStatus::Committed | InboundTlcStatus::LocalRemoved)
-            )
+        let uncommitted_local_remove = matches!(
+            tlc.status,
+            TlcStatus::Inbound(InboundTlcStatus::RemoveAckConfirmed)
+        ) && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+            && !tlc
+                .applied_flags
+                .contains(AppliedFlags::LOCAL_REMOVE_COMMITTED);
+        if !uncommitted_local_remove
+            && (tlc.removed_confirmed_at.is_some()
+                || !matches!(
+                    tlc.status,
+                    TlcStatus::Inbound(
+                        InboundTlcStatus::Committed | InboundTlcStatus::LocalRemoved
+                    )
+                ))
         {
             return None;
         }

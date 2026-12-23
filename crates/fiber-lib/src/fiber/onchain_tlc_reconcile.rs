@@ -793,7 +793,7 @@ pub(crate) fn collect_onchain_received_timeout_settled_tlcs(
         .tlcs
         .iter()
         .filter(|tlc| {
-            tlc.removed_confirmed_at.is_none()
+            (tlc.removed_confirmed_at.is_none() || is_uncommitted_local_inbound_remove(tlc))
                 && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
                 && (can_reconcile_onchain_fulfillment(tlc)
                     || matches!(tlc.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_))))
@@ -889,9 +889,18 @@ pub(crate) fn has_unresolved_onchain_tlcs(
         .any(can_reconcile_onchain_fulfillment)
 }
 
+fn is_uncommitted_local_inbound_remove(tlc: &TlcInfo) -> bool {
+    !tlc.is_offered()
+        && tlc.inbound_status() == InboundTlcStatus::RemoveAckConfirmed
+        && !tlc.applied_flags.contains(AppliedFlags::REMOVE)
+        && !tlc
+            .applied_flags
+            .contains(AppliedFlags::LOCAL_REMOVE_COMMITTED)
+}
+
 pub(crate) fn can_reconcile_onchain_fulfillment(tlc: &TlcInfo) -> bool {
     if tlc.removed_confirmed_at.is_some() {
-        return false;
+        return is_uncommitted_local_inbound_remove(tlc);
     }
 
     if tlc.removed_reason.is_some() {
