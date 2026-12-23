@@ -6910,6 +6910,15 @@ where
             request.funding_fee_rate,
             request.udt_type_script.is_some(),
         );
+        if !state.channels.contains_key(&channel_id)
+            || state.store.get_channel_actor_state(&channel_id).is_none()
+        {
+            debug!(
+                "Skipping do_update_channel_funding: channel {:?} no longer exists (likely aborted)",
+                channel_id
+            );
+            return Ok(());
+        }
         let prev_funding_tx_hash = state
             .store
             .get_channel_actor_state(&channel_id)
@@ -6981,7 +6990,7 @@ where
             let tx_json = serde_json::to_string(&tx_json).unwrap_or_default();
             debug!(target: "fnn::fiber::network::funding", "Funding transaction updated on our part (attempt {}/{}): {}", retry_count + 1, FUNDING_RETRY_MAX_TOTAL_ATTEMPTS, tx_json);
         }
-        state
+        if let Err(err) = state
             .send_command_to_channel(
                 channel_id,
                 ChannelCommand::TxCollaborationCommand(TxCollaborationCommand::TxUpdate(
@@ -6990,7 +6999,13 @@ where
                     },
                 )),
             )
-            .await?;
+            .await
+        {
+            let _ = self
+                .chain_actor
+                .send_message(CkbChainMessage::RemoveFundingTx(tx.hash().into()));
+            return Err(err);
+        }
         Ok(())
     }
 
