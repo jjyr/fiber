@@ -5455,6 +5455,40 @@ where
                         FiberActorCommand::PaymentTlcUpdated(session.session_key()),
                     ))
                     .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                // If an attempt's first-hop channel is already closed or missing and does not
+                // own the attempt, that channel will never come back online to trigger
+                // `retry_pending_payments_for_channel`. Retry it directly so orphan `Created`
+                // / `Retrying` attempts cannot remain stuck forever.
+                if !session.status.is_final() {
+                    for attempt in session.attempts() {
+                        if matches!(
+                            attempt.status,
+                            fiber_types::AttemptStatus::Created
+                                | fiber_types::AttemptStatus::Retrying
+                        ) {
+                            let first_hop_unavailable = attempt
+                                .first_hop_channel_outpoint()
+                                .map(|outpoint| {
+                                    self.store
+                                        .get_channel_state_by_outpoint(outpoint)
+                                        .is_none_or(|ch| {
+                                            ch.is_closed() && !ch.owns_payment_attempt(attempt)
+                                        })
+                                })
+                                .unwrap_or(true);
+                            if first_hop_unavailable {
+                                myself
+                                    .send_message(FiberActorMessage::new_event(
+                                        FiberActorEvent::RetrySendPayment(
+                                            session.session_key(),
+                                            Some(attempt.id),
+                                        ),
+                                    ))
+                                    .expect(ASSUME_NETWORK_ACTOR_ALIVE);
+                            }
+                        }
+                    }
+                }
             } else {
                 // A crash may leave only the index after all work and the final
                 // result were committed. Retire that stale recovery entry.
@@ -6200,6 +6234,51 @@ where
         let channel_id = match state.outpoint_channel_map.get(&channel_outpoint) {
             Some(channel_id) if state.is_channel_online(channel_id) => *channel_id,
             _ => {
+                // Never fail an upstream relay TLC with `UnknownNextPeer` while the
+                // downstream channel is temporarily offline/reestablishing if it already
+                // durably owns a created or queued forward for `previous_tlc`. Failing
+                // upstream while the downstream TLC can still fulfill causes permanent
+                // relay fund loss.
+                if let Some(prev) = previous_tlc {
+                    if let Some(ch) = self.store.get_channel_state_by_outpoint(&channel_outpoint) {
+                        if let Some(existing) = ch
+                            .tlc_state
+                            .offered_tlcs
+                            .tlcs
+                            .iter()
+                            .chain(ch.session.remove_effects.iter().map(|(tlc, _)| tlc))
+                            .find(|tlc| {
+                                tlc.forwarding_tlc == Some((prev.prev_channel_id, prev.prev_tlc_id))
+                                    && tlc.payment_hash == payment_hash
+                            })
+                        {
+                            let _ = state.network.send_message(FiberActorMessage::new_event(
+                                FiberActorEvent::AddTlcResult(
+                                    PaymentSessionKey {
+                                        payment_hash,
+                                        upstream_tlc_key,
+                                    },
+                                    attempt_id,
+                                    Ok((ch.get_id(), u64::from(existing.tlc_id))),
+                                    previous_tlc,
+                                ),
+                            ));
+                            return Ok(None);
+                        }
+                        if !ch.is_closed()
+                            && ch.retryable_tlc_operations.iter().any(|op| {
+                                matches!(
+                                    op,
+                                    fiber_types::RetryableTlcOperation::AddTlc(cmd)
+                                        if cmd.previous_tlc == Some(prev)
+                                            && cmd.payment_hash == payment_hash
+                                )
+                            })
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
                 error!(
                     "Channel id not found in outpoint_channel_map with {:?}, are we connected to the peer?",
                     channel_outpoint
