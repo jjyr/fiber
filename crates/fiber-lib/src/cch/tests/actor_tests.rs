@@ -1133,6 +1133,7 @@ impl TestHarness {
         );
         self.event_port.send(CchTrackingEvent::PaymentChanged {
             payment_hash,
+            source: InvoiceSource::Fiber,
             status: PaymentStatus::Success,
             payment_preimage: Some(preimage),
             failure_reason: None,
@@ -1146,6 +1147,7 @@ impl TestHarness {
         // First send Inflight event (simulating what SendLightningOutgoingPaymentExecutor would do)
         self.event_port.send(CchTrackingEvent::PaymentChanged {
             payment_hash,
+            source: InvoiceSource::Lightning,
             status: PaymentStatus::Inflight,
             payment_preimage: None,
             failure_reason: None,
@@ -1153,6 +1155,7 @@ impl TestHarness {
         // Then send Success event (simulating LND tracking detecting payment completion)
         self.event_port.send(CchTrackingEvent::PaymentChanged {
             payment_hash,
+            source: InvoiceSource::Lightning,
             status: PaymentStatus::Success,
             payment_preimage: Some(preimage),
             failure_reason: None,

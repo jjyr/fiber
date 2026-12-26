@@ -645,7 +645,7 @@ where
         }
         match message {
             FiberChannelMessage::ShutdownV2(shutdown) => {
-                self.receive_shutdown_v2(state, shutdown).await
+                self.receive_shutdown_v2(myself, state, shutdown).await
             }
             FiberChannelMessage::ClosingSignedV2(closing) => {
                 self.receive_closing_v2(state, closing).await
@@ -12478,6 +12478,7 @@ where
 
     async fn receive_shutdown_v2(
         &self,
+        myself: &ActorRef<ChannelActorMessage>,
         state: &mut ChannelActorState,
         message: ShutdownV2,
     ) -> ProcessingChannelResult {
@@ -12520,12 +12521,15 @@ where
                 &message.close_script,
             )?;
         }
-        if state.tlc_state.all_tlcs().any(|tlc| {
-            matches!(
-                tlc.status,
-                fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::RemoteAnnounced)
-            )
-        }) {
+        let auto_accept = state.session.closing.is_none();
+        if auto_accept
+            && state.tlc_state.all_tlcs().any(|tlc| {
+                matches!(
+                    tlc.status,
+                    fiber_types::TlcStatus::Inbound(fiber_types::InboundTlcStatus::RemoteAnnounced)
+                )
+            })
+        {
             return Err(invalid("Pending inbound TLCs prevent shutdown"));
         }
         // Validate the auto-accept minimum before changing shutdown state: the
@@ -12533,11 +12537,24 @@ where
         // after recording remote_shutdown_info would leave a stale remote info
         // next to a later local closing session without a remote advertisement,
         // and V2 validation would reject the channel after a restart.
-        let auto_accept = state.session.closing.is_none();
         if auto_accept && message.fee_rate < state.commitment_fee_rate {
             return Err(invalid(
                 "V2 shutdown fee does not allow automatic acceptance",
             ));
+        }
+        let has_local_announced_outbound = state.tlc_state.all_tlcs().any(|tlc| {
+            matches!(
+                tlc.status,
+                fiber_types::TlcStatus::Outbound(fiber_types::OutboundTlcStatus::LocalAnnounced)
+            )
+        });
+        if auto_accept
+            && has_local_announced_outbound
+            && !state.tlc_state.waiting_ack
+            && !state.reestablishing
+            && state.channel_signer.local_material().is_some()
+        {
+            let _ = self.handle_commitment_signed_command(myself, state).await;
         }
         let remote_shutdown_info = fiber_types::ShutdownInfo {
             close_script: message.close_script,

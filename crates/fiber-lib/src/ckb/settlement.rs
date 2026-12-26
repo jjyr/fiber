@@ -416,6 +416,7 @@ pub(crate) fn classify_settlement_transition(
                 new_amount = new_amount.saturating_sub(settlement_witness.settlement_remote_amount);
                 if settlement_witness.settlement_local_pubkey_hash == [0u8; 20]
                     && settlement_witness.settlement_local_amount == 0
+                    && settlement_witness.pending_htlc_count == 0
                 {
                     two_parties_all_settled = true;
                 }
@@ -425,6 +426,7 @@ pub(crate) fn classify_settlement_transition(
                 new_amount = new_amount.saturating_sub(settlement_witness.settlement_local_amount);
                 if settlement_witness.settlement_remote_pubkey_hash == [0u8; 20]
                     && settlement_witness.settlement_remote_amount == 0
+                    && settlement_witness.pending_htlc_count == 0
                 {
                     two_parties_all_settled = true;
                 }

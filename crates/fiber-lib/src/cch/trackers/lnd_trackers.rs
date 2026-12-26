@@ -965,6 +965,7 @@ pub fn map_lnd_payment_changed_event(payment: lnrpc::Payment) -> Result<CchTrack
 
     Ok(CchTrackingEvent::PaymentChanged {
         payment_hash: Hash256::from_str(&payment.payment_hash)?,
+        source: InvoiceSource::Lightning,
         failure_reason: None,
         payment_preimage,
         status,

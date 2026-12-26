@@ -23,6 +23,8 @@ pub enum CchTrackingEvent {
     PaymentChanged {
         /// The payment hash of the invoice.
         payment_hash: Hash256,
+        /// Set by the backend adapter, not taken from the payment payload.
+        source: InvoiceSource,
         /// The preimage of the invoice.
         payment_preimage: Option<Hash256>,
         status: PaymentStatus,
@@ -58,12 +60,14 @@ impl fmt::Debug for RedactedCchTrackingEvent<'_> {
                 .finish(),
             CchTrackingEvent::PaymentChanged {
                 payment_hash,
+                source,
                 payment_preimage,
                 status,
                 failure_reason,
             } => f
                 .debug_struct("PaymentChanged")
                 .field("payment_hash", payment_hash)
+                .field("source", source)
                 .field("status", status)
                 .field("failure_reason", failure_reason)
                 .field("has_payment_preimage", &payment_preimage.is_some())

@@ -1875,8 +1875,10 @@ where
             return Err(Error::SendPaymentError(error));
         }
 
-        for attempt in &result {
-            session.append_attempt(attempt.clone());
+        if session.is_dry_run() {
+            for attempt in &result {
+                session.append_attempt(attempt.clone());
+            }
         }
 
         return Ok(result);

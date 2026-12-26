@@ -456,12 +456,27 @@ impl CchFiberAgentHttpBackend {
 
         match invoice.status {
             fiber_json_types::CkbInvoiceStatus::Paid
-            | fiber_json_types::CkbInvoiceStatus::Cancelled
-            | fiber_json_types::CkbInvoiceStatus::Received => {
+            | fiber_json_types::CkbInvoiceStatus::Cancelled => {
                 Err(CchFiberCancelInvoiceError::Permanent(format!(
                     "cancel_invoice rpc error: {}; current invoice status: {:?}",
                     cancel_err, invoice.status
                 )))
+            }
+            fiber_json_types::CkbInvoiceStatus::Received => {
+                let err_msg = cancel_err.to_string();
+                if err_msg.contains("PaymentPreimageAlreadyExists")
+                    || err_msg.to_ascii_lowercase().contains("already settled")
+                {
+                    Err(CchFiberCancelInvoiceError::Permanent(format!(
+                        "cancel_invoice rpc error: {}; current invoice status: {:?}",
+                        cancel_err, invoice.status
+                    )))
+                } else {
+                    Err(CchFiberCancelInvoiceError::Transient(format!(
+                        "cancel_invoice rpc error while hold invoice remains cancellable: {}; current invoice status: {:?}",
+                        cancel_err, invoice.status
+                    )))
+                }
             }
             fiber_json_types::CkbInvoiceStatus::Open
             | fiber_json_types::CkbInvoiceStatus::Expired => {
@@ -949,6 +964,7 @@ fn map_send_payment_result(
     match result {
         Ok(status) => CchMessage::TrackingEvent(CchTrackingEvent::PaymentChanged {
             payment_hash,
+            source: crate::cch::trackers::InvoiceSource::Fiber,
             payment_preimage: None,
             status,
             failure_reason: None,
@@ -956,6 +972,7 @@ fn map_send_payment_result(
         Err(err) if err.contains("Payment session already exists") => {
             CchMessage::TrackingEvent(CchTrackingEvent::PaymentChanged {
                 payment_hash,
+                source: crate::cch::trackers::InvoiceSource::Fiber,
                 payment_preimage: None,
                 status: PaymentStatus::Inflight,
                 failure_reason: None,
@@ -966,6 +983,7 @@ fn map_send_payment_result(
             if is_permanent_send_payment_error(&err) {
                 CchMessage::TrackingEvent(CchTrackingEvent::PaymentChanged {
                     payment_hash,
+                    source: crate::cch::trackers::InvoiceSource::Fiber,
                     payment_preimage: None,
                     status: PaymentStatus::Failed,
                     failure_reason: Some(failure_reason),
@@ -996,6 +1014,7 @@ fn map_get_payment_result(
         Ok((status, payment_preimage, failure_reason)) => {
             CchMessage::TrackingEvent(CchTrackingEvent::PaymentChanged {
                 payment_hash,
+                source: crate::cch::trackers::InvoiceSource::Fiber,
                 payment_preimage,
                 status,
                 failure_reason,

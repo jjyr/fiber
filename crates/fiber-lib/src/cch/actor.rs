@@ -2203,19 +2203,36 @@ impl<S: CchOrderStore> CchState<S> {
         mut order: CchOrder,
         event: CchTrackingEvent,
     ) -> std::result::Result<Option<CchOrder>, CchError> {
-        if let CchTrackingEvent::InvoiceChanged { source, .. } = &event {
-            let expected_source = match &order.incoming_invoice {
-                CchInvoice::Fiber(_) => InvoiceSource::Fiber,
-                CchInvoice::Lightning(_) => InvoiceSource::Lightning,
-            };
-            if *source != expected_source {
-                tracing::warn!(
-                    "Ignoring CCH invoice event from {:?} for {:x}; expected {:?}",
-                    source,
-                    order.payment_hash,
-                    expected_source
-                );
-                return Ok(None);
+        match &event {
+            CchTrackingEvent::InvoiceChanged { source, .. } => {
+                let expected_source = match &order.incoming_invoice {
+                    CchInvoice::Fiber(_) => InvoiceSource::Fiber,
+                    CchInvoice::Lightning(_) => InvoiceSource::Lightning,
+                };
+                if *source != expected_source {
+                    tracing::warn!(
+                        "Ignoring CCH invoice event from {:?} for {:x}; expected {:?}",
+                        source,
+                        order.payment_hash,
+                        expected_source
+                    );
+                    return Ok(None);
+                }
+            }
+            CchTrackingEvent::PaymentChanged { source, .. } => {
+                let expected_source = match &order.incoming_invoice {
+                    CchInvoice::Fiber(_) => InvoiceSource::Lightning,
+                    CchInvoice::Lightning(_) => InvoiceSource::Fiber,
+                };
+                if *source != expected_source {
+                    tracing::warn!(
+                        "Ignoring CCH payment event from {:?} for {:x}; expected {:?}",
+                        source,
+                        order.payment_hash,
+                        expected_source
+                    );
+                    return Ok(None);
+                }
             }
         }
         if order.status == CchOrderStatus::Pending
@@ -2337,9 +2354,13 @@ impl<S: CchOrderStore> CchState<S> {
                 payment_session,
                 payment_preimage,
             } => {
+                if payment_session.request.trampoline_context.is_some() {
+                    return vec![];
+                }
                 let status = payment_session.status;
                 vec![CchTrackingEvent::PaymentChanged {
                     payment_hash: *payment_hash,
+                    source: InvoiceSource::Fiber,
                     payment_preimage: *payment_preimage,
                     status,
                     failure_reason: None,
@@ -2352,6 +2373,7 @@ impl<S: CchOrderStore> CchState<S> {
                 use fiber_types::payment::PaymentStatus;
                 vec![CchTrackingEvent::PaymentChanged {
                     payment_hash: *payment_hash,
+                    source: InvoiceSource::Fiber,
                     payment_preimage: None,
                     status: PaymentStatus::Inflight,
                     failure_reason: None,

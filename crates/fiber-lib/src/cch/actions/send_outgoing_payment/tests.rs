@@ -11,6 +11,7 @@ fn test_lnd_permanent_payment_error_returns_failed_event() {
     match event {
         CchTrackingEvent::PaymentChanged {
             payment_hash: event_payment_hash,
+            source: _,
             payment_preimage,
             status,
             failure_reason,
@@ -39,6 +40,7 @@ fn test_lnd_already_exists_payment_error_returns_inflight_event() {
     match event {
         CchTrackingEvent::PaymentChanged {
             payment_hash: event_payment_hash,
+            source: _,
             payment_preimage,
             status,
             failure_reason,

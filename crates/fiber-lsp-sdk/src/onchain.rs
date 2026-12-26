@@ -283,7 +283,9 @@ pub(crate) async fn validate<C: ChainVerifier>(
     let udt = source.output.type_().to_opt().is_some();
     let source_capacity: u64 = source.output.capacity().unpack();
     let remote_offset = 36 - local_offset;
-    let final_party = unlock[0] >= 0xfe && balances[remote_offset..remote_offset + 20] == [0; 20];
+    let final_party = unlock[0] >= 0xfe
+        && balances[remote_offset..remote_offset + 20] == [0; 20]
+        && remaining.is_empty();
     let source_tokens = if udt {
         u128::from_le_bytes(
             source
