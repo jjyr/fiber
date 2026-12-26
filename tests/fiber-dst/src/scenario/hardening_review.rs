@@ -2568,6 +2568,7 @@ impl Driver {
             is_trampoline_hop: false,
             upstream_tlc_key: None,
         });
+        stale_ch.tlc_state.received_tlcs.increment_next_id();
 
         let store = self.runtime.store(node)?;
         store.insert_invoice(invoice, None)?;
