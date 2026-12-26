@@ -652,6 +652,12 @@ impl Harness {
         .map_err(|error| anyhow!(error))
     }
 
+    /// Clear any recorded clean-crash recovery digest for `node` when a probe intentionally
+    /// mutates the node's offline store before restarting it.
+    pub(crate) fn invalidate_pre_crash_recovery_expectation(&self, node: usize) {
+        self.nodes.borrow_mut()[node].pre_crash_recovery_expectation = None;
+    }
+
     pub(crate) fn funding_record_absent(&self, node: usize, channel: Hash256) -> Result<bool> {
         let store = self.store(node)?;
         Ok(simulation::channel_records(&store, &channel).is_none())
