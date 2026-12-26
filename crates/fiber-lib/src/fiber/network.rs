@@ -7052,12 +7052,10 @@ where
             ));
         };
 
-        let source = self.network_graph.read().await.get_source_pubkey();
-        let router_hops = self
-            .network_graph
-            .read()
-            .await
-            .build_path(source, command)?;
+        let mut graph = self.network_graph.write().await;
+        graph.load_from_store();
+        let source = graph.get_source_pubkey();
+        let router_hops = graph.build_path(source, command)?;
 
         Ok(PaymentRouter { router_hops })
     }
