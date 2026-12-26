@@ -622,6 +622,7 @@ impl Actor for MockNetworkActor {
                             .as_secs(),
                         failed_error: None,
                         failed_error_code: None,
+                        is_trampoline_relay: false,
                         custom_records: None,
                         fee: 0,
                         #[cfg(any(debug_assertions, test, feature = "bench"))]

@@ -3023,6 +3023,12 @@ where
                     continue;
                 }
 
+                if !channel_update.enabled {
+                    continue;
+                }
+                if agg_amount < channel_update.tlc_minimum_value {
+                    continue;
+                }
                 let is_initial = from == source;
                 let fee = if is_initial {
                     0
@@ -3084,7 +3090,7 @@ where
                 let weight = self.edge_weight(amount_to_send, fee, current_incoming_tlc_expiry)?;
                 let distance = self.calculate_distance_based_probability(probability, weight)?;
 
-                if let Some((old_distance, _fee, _edge)) = &found {
+                if let Some((old_distance, _fee, _exp, _edge)) = &found {
                     if distance >= *old_distance {
                         continue;
                     }
@@ -3092,6 +3098,7 @@ where
                 found = Some((
                     distance,
                     fee,
+                    current_incoming_tlc_expiry,
                     RouterHop {
                         target: to,
                         channel_outpoint: channel_info.channel_outpoint.clone(),
@@ -3100,12 +3107,8 @@ where
                     },
                 ));
             }
-            if let Some((_, fee, edge)) = found {
-                agg_tlc_expiry = checked_add_u64(
-                    agg_tlc_expiry,
-                    edge.incoming_tlc_expiry,
-                    "build_router aggregate tlc_expiry",
-                )?;
+            if let Some((_, fee, next_tlc_expiry, edge)) = found {
+                agg_tlc_expiry = next_tlc_expiry;
                 agg_amount =
                     checked_add_u128(edge.amount_received, fee, "build_router aggregate amount")?;
                 path.push(edge.clone());

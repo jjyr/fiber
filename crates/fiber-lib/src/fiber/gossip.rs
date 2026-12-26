@@ -4228,6 +4228,19 @@ async fn get_channel_tx(
             transaction: Some(tx),
             tx_status: TxStatus::Committed(_, block_hash, _),
         }) => Ok((tx, block_hash.into())),
+        Ok(GetTxResponse {
+            tx_status: status @ (TxStatus::Pending | TxStatus::Proposed | TxStatus::Unknown),
+            ..
+        }) => Err(
+            VerifyBroadcastMessageError::DeferredChannelAnnouncementVerification(
+                outpoint.clone(),
+                format!(
+                    "Channel announcement transaction {:?} not yet committed: {:?}",
+                    &outpoint.tx_hash(),
+                    status
+                ),
+            ),
+        ),
         Ok(response) => Err(VerifyBroadcastMessageError::InvalidParameter(format!(
             "Channel announcement transaction {:?} not committed: {:?}",
             &outpoint.tx_hash(),

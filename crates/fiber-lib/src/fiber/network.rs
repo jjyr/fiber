@@ -837,6 +837,8 @@ pub struct SendPaymentResponse {
     // Written by the payment data plane; only the hosted delivery path reads it.
     #[cfg_attr(not(feature = "lsp"), allow(dead_code))]
     pub(crate) failed_error_code: Option<TlcErrorCode>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) is_trampoline_relay: bool,
     pub custom_records: Option<PaymentCustomRecords>,
     pub fee: u128,
     #[cfg(any(debug_assertions, test, feature = "bench"))]
@@ -6694,6 +6696,11 @@ where
             return Err("cannot fail hosted upstream TLC without its shared secret".into());
         }
         let session_key = request.hosted_session_key();
+        // Bug #39: never fail/refund an upstream hosted trampoline while a live PaymentActor is
+        // still building routes before its deferred `PaymentSession` persistence completes.
+        if state.inflight_payments.contains_key(&session_key) {
+            return Ok(false);
+        }
         if let Some(session) = state.store.get_payment_session(session_key) {
             if session.status != PaymentStatus::Failed {
                 return Ok(false);

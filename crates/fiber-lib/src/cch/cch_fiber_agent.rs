@@ -850,17 +850,23 @@ impl CchFiberAgentRef {
                 )),
                 target_ref,
                 move |result: Result<SendPaymentResponse, String>| {
-                    map_get_payment_result(
-                        result.map(|response| {
-                            (
+                    let filtered = result.and_then(|response| {
+                        // Bug #38: never mistake a public trampoline relay session occupying
+                        // `PaymentSessionKey(H, None)` for CCH's own outgoing Fiber payment.
+                        if response.is_trampoline_relay {
+                            Err(
+                                "Payment session belongs to a trampoline relay, not an outgoing CCH payment"
+                                    .to_string(),
+                            )
+                        } else {
+                            Ok((
                                 response.status,
                                 response.payment_preimage,
                                 response.failed_error,
-                            )
-                        }),
-                        payment_hash,
-                        retry_count,
-                    )
+                            ))
+                        }
+                    });
+                    map_get_payment_result(filtered, payment_hash, retry_count)
                 }
             ),
             Self::Rpc(rpc_actor) => forward!(

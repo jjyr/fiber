@@ -3330,7 +3330,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
             .output_data(Bytes::default());
         tx_builder = build_settlement_transaction(
             tx_builder,
-            witness_for_commitment_cell,
+            witness_for_commitment_cell.clone(),
             placeholder_witness_for_change,
         );
 
@@ -3396,6 +3396,57 @@ fn build_settlement_tx<S: WatchtowerStore>(
                     vec![new_commitment_output, adjusted_settlement_output]
                 };
                 let tx = tx_builder.set_outputs(outputs).build();
+                return build_signed_settlement_tx(
+                    events,
+                    store,
+                    self_node_id,
+                    channel_data.channel_id,
+                    tx,
+                    key_purpose,
+                    unlock.with_preimage,
+                    unlock_key,
+                    signer,
+                    None,
+                    None,
+                );
+            }
+        }
+
+        // Bug #41: when the wallet has 0 spare live cells (or all are temporarily held) and no
+        // external fee-input `since` constraint is required, self-fund the settlement directly
+        // from the commitment cell if it has enough capacity to cover output(s) + fee.
+        if fee_input_since == 0 {
+            let self_funded_builder =
+                tx_builder.set_witnesses(vec![witness_for_commitment_cell.pack()]);
+            let tx_size = u64::try_from(
+                self_funded_builder
+                    .clone()
+                    .build()
+                    .data()
+                    .serialized_size_in_block(),
+            )
+            .map_err(|_| {
+                ArithmeticError::new("transaction size does not fit into u64".to_string())
+            })?;
+            let fee = fee_calculator.fee(tx_size);
+            let required_capacity =
+                checked_add_u64(min_outputs_plus_change, fee, "settlement required capacity")?;
+            if capacity >= required_capacity {
+                let adjusted_settlement_output = change_output
+                    .as_builder()
+                    .capacity(
+                        checked_sub_u64(capacity, new_capacity, "settlement output capacity")
+                            .and_then(|amount| {
+                                checked_sub_u64(amount, fee, "settlement output capacity")
+                            })?,
+                    )
+                    .build();
+                let outputs = if two_parties_all_settled {
+                    vec![adjusted_settlement_output]
+                } else {
+                    vec![new_commitment_output, adjusted_settlement_output]
+                };
+                let tx = self_funded_builder.set_outputs(outputs).build();
                 return build_signed_settlement_tx(
                     events,
                     store,
@@ -3610,7 +3661,7 @@ fn build_settlement_tx<S: WatchtowerStore>(
             .output_data(Bytes::default());
         tx_builder = build_settlement_transaction(
             tx_builder,
-            witness_for_commitment_cell,
+            witness_for_commitment_cell.clone(),
             placeholder_witness_for_change,
         );
 
@@ -4192,6 +4243,10 @@ fn apply_local_settlement_signature(
     let tx = tx.data().into_view();
     let settlement_witness =
         splice_commitment_witness_signature(&tx, signature_bytes, with_preimage)?;
+    if tx.inputs().len() == 1 {
+        let witnesses = vec![settlement_witness.pack()];
+        return Ok(tx.as_advanced_builder().set_witnesses(witnesses).build());
+    }
     let witness = tx.witnesses().get(1).expect("get witness at index 1");
     let mut blake2b = new_blake2b();
     blake2b.update(tx.hash().as_slice());

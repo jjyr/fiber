@@ -760,6 +760,8 @@ impl SendPaymentResponse {
             failed_error: session.last_error.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             failed_error_code: session.last_error_code,
+            #[cfg(not(target_arch = "wasm32"))]
+            is_trampoline_relay: session.request.trampoline_context.is_some(),
             created_at: session.created_at,
             last_updated_at: session.last_updated_at,
             custom_records: session.request.custom_records.clone(),
@@ -1970,6 +1972,17 @@ where
 
         if !session.is_dry_run() {
             if *persist_session_with_attempt {
+                // Bug #39 defense in depth: never overwrite a terminal `Failed` session written
+                // concurrently (e.g. by buffered-trampoline expiry/cancellation) before dispatch.
+                if self
+                    .store
+                    .get_persisted_payment_status(session.session_key())
+                    == Some(PaymentStatus::Failed)
+                {
+                    return Err(Error::SendPaymentError(
+                        "Payment session already failed before dispatch".to_string(),
+                    ));
+                }
                 self.store
                     .insert_payment_session_and_attempt(session.clone(), attempt.clone());
                 *persist_session_with_attempt = false;

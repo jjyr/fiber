@@ -4079,6 +4079,7 @@ impl Actor for ReconciliationNetworkActor {
                     last_updated_at: 0,
                     failed_error: Some("persisted session failure".to_string()),
                     failed_error_code: Some(state.1),
+                    is_trampoline_relay: false,
                     custom_records: None,
                     fee: 0,
                     routers: vec![],

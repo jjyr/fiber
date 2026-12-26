@@ -1664,7 +1664,10 @@ impl LspService {
             return Ok(());
         };
         let payment_hash = delivery.payment_hash;
-        if matches!(delivery.status, LspPaymentDeliveryStatus::InFlight) {
+        if matches!(
+            delivery.status,
+            LspPaymentDeliveryStatus::InFlight | LspPaymentDeliveryStatus::Dispatching
+        ) {
             return Ok(());
         }
         if delivery.status.is_final() {

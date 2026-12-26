@@ -2449,6 +2449,7 @@ impl NetworkGraphStateStore for Store {
 
         let mut batch = self.batch();
 
+        let is_trampoline = session.request.trampoline_context.is_some();
         let session_kv = KeyValue::PaymentSession(session.session_key(), session);
         batch.put(session_kv.key(), session_kv.value());
 
@@ -2479,7 +2480,8 @@ impl NetworkGraphStateStore for Store {
         if is_public {
             self.publish_payment_result(payment_hash);
         }
-        if attempt.upstream_tlc_key.is_none() {
+        // Bug #38: never notify CCH of PutAttempt for forwarded trampoline relay sessions.
+        if attempt.upstream_tlc_key.is_none() && !is_trampoline {
             self.notify(StoreChange::PutAttempt {
                 payment_hash: attempt.payment_hash,
                 attempt_status: attempt.status,
@@ -2558,7 +2560,11 @@ impl NetworkGraphStateStore for Store {
         }
 
         batch.commit();
-        if attempt.upstream_tlc_key.is_none() {
+        if attempt.upstream_tlc_key.is_none()
+            && self
+                .get_payment_session(attempt.session_key())
+                .is_none_or(|s| s.request.trampoline_context.is_none())
+        {
             self.notify(StoreChange::PutAttempt {
                 payment_hash: attempt.payment_hash,
                 attempt_status: attempt.status,
