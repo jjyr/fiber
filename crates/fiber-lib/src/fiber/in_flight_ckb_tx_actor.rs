@@ -170,7 +170,7 @@ where
                     return Ok(());
                 }
                 state.result = Some(result.clone());
-                self.report_tracing_result(myself, result).await
+                self.report_tracing_result(myself, state, result).await
             }
             InFlightCkbTxActorMessage::SendTx {
                 tx,
@@ -323,7 +323,7 @@ where
     ) -> Result<(), ActorProcessingErr> {
         if let Some(result) = state.result.as_ref().cloned() {
             // Already got the result, retry
-            return self.report_tracing_result(myself, result).await;
+            return self.report_tracing_result(myself, state, result).await;
         }
 
         let tx = match state.transaction.as_ref().cloned() {
@@ -402,6 +402,7 @@ where
     async fn report_tracing_result(
         &self,
         myself: ActorRef<InFlightCkbTxActorMessage>,
+        state: &mut InFlightCkbTxActorState,
         result: CkbTxTracingResult,
     ) -> Result<(), ActorProcessingErr> {
         tracing::debug!(
@@ -410,7 +411,7 @@ where
             self.tx_kind,
             result.tx_status,
         );
-        let message = match (self.tx_kind.clone(), result.tx_status) {
+        let message = match (self.tx_kind.clone(), result.tx_status.clone()) {
             (
                 InFlightCkbTxKind::Funding(..),
                 TxStatus::Committed(block_number, block_hash, tx_index),
@@ -418,20 +419,41 @@ where
                 let _ = self
                     .chain_actor
                     .send_message(CkbChainMessage::CommitFundingTx(self.tx_hash, block_number));
-                if let Ok(Some(timestamp)) = self
+                match self
                     .chain_client
                     .get_block_timestamp(block_hash.clone().into())
                     .await
                 {
-                    FiberActorEvent::FundingTransactionConfirmed(
+                    Ok(Some(timestamp)) => FiberActorEvent::FundingTransactionConfirmed(
                         OutPoint::new(self.tx_hash.into(), DUMMY_FUNDING_TX_INDEX),
                         block_hash.clone(),
                         tx_index,
                         timestamp,
-                    )
-                } else {
-                    // ignore the error and let it retry later on the next SendTx message.
-                    return Ok(());
+                    ),
+                    Ok(None) => {
+                        // Block hash was orphaned by a reorg: clear cached result and re-trace
+                        // so the canonical block hash (or reorg rejection) is observed.
+                        state.result = None;
+                        self.spawn_tracer(
+                            &myself,
+                            state.tracer_mask(),
+                            state.watched_inputs.clone(),
+                        )?;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        // Transient CKB RPC failure: schedule self-retry even in trace-only mode
+                        // (`transaction: None`) where no periodic SendTx timer is running.
+                        if state.transaction.is_none() {
+                            let retry_result = result.clone();
+                            myself.send_after(self.interval(), move || {
+                                InFlightCkbTxActorMessage::Internal(
+                                    InternalMessage::ReportTracingResult(retry_result),
+                                )
+                            });
+                        }
+                        return Ok(());
+                    }
                 }
             }
             (InFlightCkbTxKind::Funding(_channel_id), status) => {

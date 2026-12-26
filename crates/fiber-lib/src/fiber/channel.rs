@@ -2399,8 +2399,12 @@ where
                 return Ok(u64::from(existing.tlc_id));
             }
         }
+        let saved_state = state.clone();
         let tlc_id = self.add_tlc_update(state, command)?;
-        self.handle_commitment_signed_command(myself, state).await?;
+        if let Err(err) = self.handle_commitment_signed_command(myself, state).await {
+            *state = saved_state;
+            return Err(err);
+        }
         Ok(tlc_id)
     }
 
@@ -2445,13 +2449,17 @@ where
         state: &mut ChannelActorState,
         command: RemoveTlcCommand,
     ) -> ProcessingChannelResult {
+        let saved_state = state.clone();
         self.remove_tlc_update(state, command)?;
         if matches!(state.state, ChannelState::ShuttingDown(flags) if flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION))
         {
             // The published close transaction precludes a new CS; notify after the next save.
             return Ok(());
         }
-        self.handle_commitment_signed_command(myself, state).await?;
+        if let Err(err) = self.handle_commitment_signed_command(myself, state).await {
+            *state = saved_state;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -9350,6 +9358,7 @@ impl ChannelActorState {
     }
 
     fn check_for_tlc_update(&self, action: TlcUpdateAction) -> ProcessingChannelResult {
+        self.ensure_v2_not_quarantined()?;
         match action {
             TlcUpdateAction::AddTlcCommand { amount: _ } | TlcUpdateAction::RemoveTlcPeer => {
                 if !self.can_be_tlc_sender() {
@@ -11125,6 +11134,8 @@ impl ChannelActorState {
             | ChannelState::ShuttingDown(..)
             | ChannelState::AwaitingChannelReady(_)
                 if force => {}
+            ChannelState::AwaitingTxSignatures(_) | ChannelState::SigningCommitment(_)
+                if force && self.latest_commitment_transaction().is_some() => {}
             ChannelState::Stale if force && !close_by_us => {}
             ChannelState::Closed(flags)
                 if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
@@ -13740,8 +13751,10 @@ where
                 .await;
             return;
         }
+        let saved_state = state.clone();
         let mut changed = false;
         let mut add_results = Vec::new();
+        let mut popped_removes = Vec::new();
         while !state.is_waiting_tlc_ack() && !state.reestablishing {
             let Some(operation) = state.retryable_tlc_operations.pop_front() else {
                 break;
@@ -13753,15 +13766,17 @@ where
                     add_results.push((command, result));
                 }
                 RetryableTlcOperation::RemoveTlc(tlc_id, reason) => {
-                    changed |= self
-                        .remove_tlc_update(
-                            state,
-                            RemoveTlcCommand {
-                                id: u64::from(tlc_id),
-                                reason,
-                            },
-                        )
-                        .is_ok();
+                    let remove_res = self.remove_tlc_update(
+                        state,
+                        RemoveTlcCommand {
+                            id: u64::from(tlc_id),
+                            reason: reason.clone(),
+                        },
+                    );
+                    if remove_res.is_ok() {
+                        changed = true;
+                        popped_removes.push(RetryableTlcOperation::RemoveTlc(tlc_id, reason));
+                    }
                 }
             }
         }
@@ -13769,6 +13784,11 @@ where
             // Persist/sign the whole batch before reporting successful additions.
             if let Err(error) = self.handle_commitment_signed_command(myself, state).await {
                 tracing::error!(?error, channel_id = ?state.id, "Unable to sign V2 TLC batch");
+                let remaining_ops = std::mem::take(&mut state.retryable_tlc_operations);
+                *state = saved_state;
+                state.retryable_tlc_operations.clear();
+                state.retryable_tlc_operations.extend(popped_removes);
+                state.retryable_tlc_operations.extend(remaining_ops);
                 self.store.insert_channel_actor_state(state.clone());
                 for (_, result) in &mut add_results {
                     if result.is_ok() {

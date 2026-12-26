@@ -2387,9 +2387,20 @@ where
                 allow_mpp,
             );
             for (edge, new_target, expiry_delta, fee) in direct_channels {
-                let final_tlc_expiry = final_tlc_expiry.saturating_add(expiry_delta);
+                let Some(final_tlc_expiry) = final_tlc_expiry
+                    .checked_add(expiry_delta)
+                    .filter(|&e| e <= tlc_expiry_limit)
+                else {
+                    continue;
+                };
                 let next_amount = amount.map(|a| a.saturating_add(fee));
-                let max_fee_amount = max_fee_amount.map(|x| x.saturating_sub(fee));
+                let max_fee_amount = match max_fee_amount {
+                    Some(limit) => match limit.checked_sub(fee) {
+                        Some(rem) => Some(rem),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 if let Ok(res) = self.inner_find_path(
                     source,
                     new_target,

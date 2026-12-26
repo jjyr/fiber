@@ -1675,6 +1675,17 @@ where
                         TlcErrorCode::FeeInsufficient.as_ref().to_string(),
                     ));
                 }
+            } else {
+                let route_fee = hops
+                    .first()
+                    .map(|hop| hop.amount.saturating_sub(amount))
+                    .unwrap_or(0);
+                if max_fee.is_some_and(|rem| route_fee > rem) {
+                    session.last_error_code = Some(TlcErrorCode::FeeInsufficient);
+                    return Err(Error::SendPaymentError(
+                        TlcErrorCode::FeeInsufficient.as_ref().to_string(),
+                    ));
+                }
             }
 
             check_trampoline_outgoing_tlc_expiry(session, &hops)?;

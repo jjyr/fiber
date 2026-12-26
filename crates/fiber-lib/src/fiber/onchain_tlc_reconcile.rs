@@ -126,6 +126,7 @@ pub fn select_commitment_settlement_data(
 }
 
 /// Accept a candidate snapshot only when its witness hash matches the on-chain commitment lock.
+#[cfg(test)]
 pub fn verify_and_select_settlement_data<'a>(
     channel_data: &'a ChannelData,
     commitment_lock: &Script,

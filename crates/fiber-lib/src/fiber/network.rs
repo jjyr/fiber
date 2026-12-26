@@ -107,7 +107,7 @@ use crate::fiber::onchain_tlc_reconcile::{
     collect_onchain_received_timeout_settled_tlcs, collect_onchain_timeout_settled_tlcs,
     confirm_onchain_payer_fulfill, has_unresolved_onchain_tlcs, onchain_fulfilled_preimage,
     parse_commitment_lock, recover_shutdown_settlement_data_with_superseded,
-    verify_and_select_settlement_data, OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
+    OnChainConfirmedPayerTlc, OnChainTimeoutTlcRole,
 };
 use crate::fiber::payment::{
     PaymentActor, PaymentActorArguments, PaymentActorMessage, PaymentSessionExt, PaymentStartError,
@@ -3253,9 +3253,20 @@ where
                         ChannelState::ChannelReady
                             | ChannelState::ShuttingDown(..)
                             | ChannelState::AwaitingChannelReady(_)
+                            | ChannelState::AwaitingTxSignatures(_)
+                            | ChannelState::SigningCommitment(_)
                             | ChannelState::Stale
                     ) {
                         if let Some(actor_state) = self.store.get_channel_actor_state(&channel_id) {
+                            if matches!(
+                                channel_state,
+                                ChannelState::AwaitingTxSignatures(_)
+                                    | ChannelState::SigningCommitment(_)
+                            ) && (actor_state.latest_commitment_transaction().is_none()
+                                || actor_state.get_funding_transaction_outpoint().is_none())
+                            {
+                                continue;
+                            }
                             let funding_lock_script = state
                                 .get_cached_channel_funding_lock_script(channel_id, &actor_state);
                             let chain_client = self.chain_client.clone();
@@ -6069,13 +6080,18 @@ where
             state.state,
             ChannelState::Closed(flags) if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
         );
+        let can_observe_early_force_close = matches!(
+            state.state,
+            ChannelState::AwaitingTxSignatures(_) | ChannelState::SigningCommitment(_)
+        ) && state.latest_commitment_transaction().is_some();
         if !matches!(
             state.state,
             ChannelState::ChannelReady
                 | ChannelState::ShuttingDown(..)
                 | ChannelState::AwaitingChannelReady(_)
                 | ChannelState::Stale
-        ) && !waiting_settlement
+        ) && !can_observe_early_force_close
+            && !waiting_settlement
         {
             return;
         }
@@ -6126,8 +6142,15 @@ where
                             if let Some(channel_data) =
                                 self.store.get_local_watch_channel(&channel_id)
                             {
+                                let superseded = self
+                                    .store
+                                    .get_local_superseded_remote_settlements(&channel_id);
                                 if let Some((for_remote, commitment_number, settlement_data)) =
-                                    verify_and_select_settlement_data(&channel_data, &output.lock())
+                                    recover_shutdown_settlement_data_with_superseded(
+                                        &channel_data,
+                                        &superseded,
+                                        &output.lock(),
+                                    )
                                 {
                                     let record = ShutdownSettlementRecord {
                                         shutdown_tx_hash: tx_hash.unpack(),
