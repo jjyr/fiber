@@ -1563,10 +1563,16 @@ where
         }
     }
 
-    async fn update_graph_with_tlc_fail(&self, network: &FiberActorRef, tlc_error_detail: &TlcErr) {
+    fn broadcast_channel_update_from_tlc_fail(
+        &self,
+        network: &FiberActorRef,
+        tlc_error_detail: &TlcErr,
+    ) {
         let error_code = tlc_error_detail.error_code();
         // https://github.com/lightning/bolts/blob/master/04-onion-routing.md#rationale-6
-        // we now still update the graph, maybe we need to remove it later?
+        // Forward embedded signed ChannelUpdates from TLC failures into gossip so
+        // NetworkGraph updates stale fee/expiry/min-value/disabled policies without
+        // waiting for gossip propagation.
         if error_code.is_update() {
             if let Some(TlcErrData::ChannelFailed {
                 channel_update: Some(channel_update),
@@ -1580,6 +1586,10 @@ where
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
             }
         }
+    }
+
+    async fn update_graph_with_tlc_fail(&self, network: &FiberActorRef, tlc_error_detail: &TlcErr) {
+        self.broadcast_channel_update_from_tlc_fail(network, tlc_error_detail);
         match tlc_error_detail.error_code() {
             TlcErrorCode::PermanentChannelFailure
             | TlcErrorCode::ChannelDisabled
@@ -2557,8 +2567,7 @@ where
                         )
                     });
                     if attribution_trusted {
-                        self.update_graph_with_tlc_fail(&self.network, &tlc_error)
-                            .await;
+                        self.broadcast_channel_update_from_tlc_fail(&self.network, &tlc_error);
                     }
                     let need_to_retry = if let Some(route_index) = route_index {
                         self.network_graph.write().await.record_attempt_fail_at_hop(
