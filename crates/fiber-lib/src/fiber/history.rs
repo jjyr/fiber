@@ -166,7 +166,7 @@ impl InternalResult {
             || (index + 1 < nodes.len() && nodes[index].channel_outpoint == *channel_outpoint)
     }
 
-    fn error_attribution_matches_hop(
+    pub(crate) fn error_attribution_matches_hop(
         nodes: &[SessionRouteNode],
         index: usize,
         tlc_err: &TlcErr,

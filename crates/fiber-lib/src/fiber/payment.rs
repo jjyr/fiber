@@ -1584,17 +1584,17 @@ where
             TlcErrorCode::PermanentChannelFailure
             | TlcErrorCode::ChannelDisabled
             | TlcErrorCode::UnknownNextPeer => {
-                let channel_outpoint = tlc_error_detail
-                    .error_channel_outpoint()
-                    .expect("expect channel outpoint");
-                let mut graph = self.network_graph.write().await;
-                debug!("debug mark channel failed: {:?}", channel_outpoint);
-                graph.mark_channel_failed(&channel_outpoint);
+                if let Some(channel_outpoint) = tlc_error_detail.error_channel_outpoint() {
+                    let mut graph = self.network_graph.write().await;
+                    debug!("debug mark channel failed: {:?}", channel_outpoint);
+                    graph.mark_channel_failed(&channel_outpoint);
+                }
             }
             TlcErrorCode::PermanentNodeFailure => {
-                let node_id = tlc_error_detail.error_node_id().expect("expect node id");
-                let mut graph = self.network_graph.write().await;
-                graph.mark_node_failed(node_id);
+                if let Some(node_id) = tlc_error_detail.error_node_id() {
+                    let mut graph = self.network_graph.write().await;
+                    graph.mark_node_failed(node_id);
+                }
             }
             _ => {}
         }
@@ -2549,6 +2549,17 @@ where
                             }
                         }
                     };
+                    let attribution_trusted = route_index.is_none_or(|idx| {
+                        crate::fiber::history::InternalResult::error_attribution_matches_hop(
+                            &attempt.route.nodes,
+                            idx,
+                            &tlc_error,
+                        )
+                    });
+                    if attribution_trusted {
+                        self.update_graph_with_tlc_fail(&self.network, &tlc_error)
+                            .await;
+                    }
                     let need_to_retry = if let Some(route_index) = route_index {
                         self.network_graph.write().await.record_attempt_fail_at_hop(
                             &attempt,
