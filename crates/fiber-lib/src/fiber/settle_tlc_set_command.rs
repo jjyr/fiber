@@ -555,16 +555,19 @@ where
                                     || t.applied_flags.contains(AppliedFlags::REMOVE)))
                     })
                 });
-        // Bug #53: require that the deduplicated fulfilled shards across off-chain + on-chain
-        // actually meet the invoice amount; never infer full MPP payment from the absence of
-        // remaining live TLCs when a sibling shard failed or timed out on-chain.
-        let mpp_recorded_satisfied = all_mpp_shards_settled_after_received
-            && self
-                .store
+        // Bug #53 & Bug #61: require that the deduplicated fulfilled shards across off-chain +
+        // on-chain actually meet the invoice amount; once satisfied, transition to `Paid` even if
+        // an older unfulfilled retry TLC sits on another channel awaiting timeout.
+        let mpp_recorded_satisfied = if invoice.allow_mpp() {
+            self.store
                 .get_invoice_fulfilled_shards(&self.payment_hash)
-                .is_none_or(|shards| {
+                .map(|shards| {
                     crate::utils::payment::is_invoice_fulfilled_by_shards(&invoice, &shards)
-                });
+                })
+                .unwrap_or(all_mpp_shards_settled_after_received)
+        } else {
+            false
+        };
         if is_invoice_fulfilled(&invoice, fulfilled_received_tlcs.iter().map(|(_, t)| t))
             || mpp_recorded_satisfied
         {

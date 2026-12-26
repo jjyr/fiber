@@ -2292,66 +2292,69 @@ where
                         tlc_info.amount,
                         tlc_info.total_amount,
                     );
-                    let is_live_or_awaiting_settlement = |st: &ChannelState| {
-                        !st.is_closed()
-                            || matches!(
-                                st,
-                                ChannelState::Closed(flags)
-                                    if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
-                            )
-                    };
-                    let has_remaining_live_mpp_shards = invoice.allow_mpp()
-                        && (state.tlc_state.received_tlcs.tlcs.iter().any(|t| {
-                            t.payment_hash == tlc_info.payment_hash
-                                && t.forwarding_tlc.is_none()
-                                && !matches!(
-                                    t.removed_reason,
-                                    Some(RemoveTlcReason::RemoveTlcFail(_))
+                    // Bug #53 & Bug #61: for MPP invoices, use the durably recorded fulfilled
+                    // shard sum when available. This prevents both underpayment (when a sibling
+                    // shard fails/times out) and false invoice expiration (when a full retry
+                    // already paid the merchant while an earlier unfulfilled attempt sits on a
+                    // force-closed channel awaiting on-chain timeout).
+                    let should_mark_paid = if !invoice.allow_mpp() {
+                        true
+                    } else if let Some(shards) = self
+                        .store
+                        .get_invoice_fulfilled_shards(&tlc_info.payment_hash)
+                    {
+                        crate::utils::payment::is_invoice_fulfilled_by_shards(&invoice, &shards)
+                    } else {
+                        let is_live_or_awaiting_settlement = |st: &ChannelState| {
+                            !st.is_closed()
+                                || matches!(
+                                    st,
+                                    ChannelState::Closed(flags)
+                                        if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
                                 )
-                        }) || self
-                            .store
-                            .get_channel_states(None)
-                            .into_iter()
-                            .filter(|(_, id, ch_state)| {
-                                *id != state.id && is_live_or_awaiting_settlement(ch_state)
-                            })
-                            .filter_map(|(_, id, _)| self.store.get_channel_actor_state(&id))
-                            .any(|other| {
-                                other.tlc_state.received_tlcs.tlcs.iter().any(|t| {
-                                    t.payment_hash == tlc_info.payment_hash
-                                        && t.forwarding_tlc.is_none()
-                                        && !matches!(
-                                            t.removed_reason,
-                                            Some(RemoveTlcReason::RemoveTlcFail(_))
-                                        )
-                                })
-                            })
-                            || self
+                        };
+                        let has_remaining_live_mpp_shards =
+                            state.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                                t.payment_hash == tlc_info.payment_hash
+                                    && t.forwarding_tlc.is_none()
+                                    && !matches!(
+                                        t.removed_reason,
+                                        Some(RemoveTlcReason::RemoveTlcFail(_))
+                                    )
+                            }) || self
                                 .store
-                                .get_payment_hold_tlcs(tlc_info.payment_hash)
-                                .iter()
-                                .any(|h| {
-                                    !(h.channel_id == state.id && h.tlc_id == tlc_info.id())
-                                        && self
-                                            .store
-                                            .get_channel_actor_state(&h.channel_id)
-                                            .is_some_and(|ch| {
-                                                is_live_or_awaiting_settlement(&ch.state)
-                                            })
-                                }));
-                    // Bug #53: for MPP invoices, require that the durably recorded fulfilled
-                    // shard sum actually meets the invoice amount before transitioning to `Paid`,
-                    // so a timed-out/failed sibling shard can never cause merchant underpayment.
-                    let mpp_amount_satisfied = !invoice.allow_mpp()
-                        || self
-                            .store
-                            .get_invoice_fulfilled_shards(&tlc_info.payment_hash)
-                            .is_none_or(|shards| {
-                                crate::utils::payment::is_invoice_fulfilled_by_shards(
-                                    &invoice, &shards,
-                                )
-                            });
-                    if !has_remaining_live_mpp_shards && mpp_amount_satisfied {
+                                .get_channel_states(None)
+                                .into_iter()
+                                .filter(|(_, id, ch_state)| {
+                                    *id != state.id && is_live_or_awaiting_settlement(ch_state)
+                                })
+                                .filter_map(|(_, id, _)| self.store.get_channel_actor_state(&id))
+                                .any(|other| {
+                                    other.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                                        t.payment_hash == tlc_info.payment_hash
+                                            && t.forwarding_tlc.is_none()
+                                            && !matches!(
+                                                t.removed_reason,
+                                                Some(RemoveTlcReason::RemoveTlcFail(_))
+                                            )
+                                    })
+                                })
+                                || self
+                                    .store
+                                    .get_payment_hold_tlcs(tlc_info.payment_hash)
+                                    .iter()
+                                    .any(|h| {
+                                        !(h.channel_id == state.id && h.tlc_id == tlc_info.id())
+                                            && self
+                                                .store
+                                                .get_channel_actor_state(&h.channel_id)
+                                                .is_some_and(|ch| {
+                                                    is_live_or_awaiting_settlement(&ch.state)
+                                                })
+                                    });
+                        !has_remaining_live_mpp_shards
+                    };
+                    if should_mark_paid {
                         self.store
                             .update_invoice_status(&tlc_info.payment_hash, CkbInvoiceStatus::Paid)
                             .expect("update invoice status failed");
