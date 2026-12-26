@@ -2285,17 +2285,42 @@ where
         if matches!(remove_reason, RemoveTlcReason::RemoveTlcFulfill(_)) {
             if tlc_info.is_received() && tlc_info.forwarding_tlc.is_none() && !was_waiting_forward {
                 if let Some(invoice) = self.store.get_invoice(&tlc_info.payment_hash) {
-                    let has_remaining_mpp_shards = invoice.allow_mpp()
-                        && (has_pending_tlc_for_payment_hash(
-                            &self.store,
-                            state,
-                            tlc_info.payment_hash,
-                        ) || self
+                    let has_remaining_live_mpp_shards = invoice.allow_mpp()
+                        && (state.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                            t.payment_hash == tlc_info.payment_hash
+                                && t.forwarding_tlc.is_none()
+                                && !matches!(
+                                    t.removed_reason,
+                                    Some(RemoveTlcReason::RemoveTlcFail(_))
+                                )
+                        }) || self
                             .store
-                            .get_payment_hold_tlcs(tlc_info.payment_hash)
-                            .iter()
-                            .any(|h| !(h.channel_id == state.id && h.tlc_id == tlc_info.id())));
-                    if !has_remaining_mpp_shards {
+                            .get_channel_states(None)
+                            .into_iter()
+                            .filter(|(_, id, ch_state)| *id != state.id && !ch_state.is_closed())
+                            .filter_map(|(_, id, _)| self.store.get_channel_actor_state(&id))
+                            .any(|other| {
+                                other.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                                    t.payment_hash == tlc_info.payment_hash
+                                        && t.forwarding_tlc.is_none()
+                                        && !matches!(
+                                            t.removed_reason,
+                                            Some(RemoveTlcReason::RemoveTlcFail(_))
+                                        )
+                                })
+                            })
+                            || self
+                                .store
+                                .get_payment_hold_tlcs(tlc_info.payment_hash)
+                                .iter()
+                                .any(|h| {
+                                    !(h.channel_id == state.id && h.tlc_id == tlc_info.id())
+                                        && self
+                                            .store
+                                            .get_channel_actor_state(&h.channel_id)
+                                            .is_some_and(|ch| !ch.is_closed())
+                                }));
+                    if !has_remaining_live_mpp_shards {
                         self.store
                             .update_invoice_status(&tlc_info.payment_hash, CkbInvoiceStatus::Paid)
                             .expect("update invoice status failed");

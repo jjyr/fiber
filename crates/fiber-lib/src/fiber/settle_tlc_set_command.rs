@@ -382,7 +382,16 @@ where
             }
             CkbInvoiceStatus::Expired => Err(TlcErrorCode::InvoiceExpired),
             CkbInvoiceStatus::Cancelled => Err(TlcErrorCode::InvoiceCancelled),
-            CkbInvoiceStatus::Paid => Err(TlcErrorCode::HoldTlcTimeout),
+            CkbInvoiceStatus::Paid => {
+                if self.allow_received_invoice
+                    && invoice.allow_mpp()
+                    && self.store.get_preimage(&self.payment_hash).is_some()
+                {
+                    Ok(())
+                } else {
+                    Err(TlcErrorCode::HoldTlcTimeout)
+                }
+            }
         }
     }
 
