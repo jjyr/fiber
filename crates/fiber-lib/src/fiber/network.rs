@@ -5417,13 +5417,19 @@ where
     fn retry_hold_tlc_sets(&self, myself: &FiberActorRef) {
         let current_time = now_timestamp_as_millis_u64();
         for (payment_hash, hold_tlcs) in self.store.get_node_hold_tlcs() {
+            let invoice_status = self.store.get_invoice_status(&payment_hash);
             if self.store.get_preimage(&payment_hash).is_some() {
                 myself
                     .send_message(FiberActorMessage::new_command(
                         FiberActorCommand::SettleReceivedHoldTlcSet(payment_hash),
                     ))
                     .expect(ASSUME_NETWORK_MYSELF_ALIVE);
-                continue;
+                if matches!(
+                    invoice_status,
+                    Some(CkbInvoiceStatus::Received | CkbInvoiceStatus::Paid)
+                ) {
+                    continue;
+                }
             }
 
             let already_timeout = hold_tlcs
@@ -5604,8 +5610,11 @@ where
             return;
         }
 
-        if self.store.get_invoice_status(&payment_hash) == Some(CkbInvoiceStatus::Received) {
-            // When invoice is marked as received, we ignore the hold TLC timeout and only
+        if matches!(
+            self.store.get_invoice_status(&payment_hash),
+            Some(CkbInvoiceStatus::Received | CkbInvoiceStatus::Paid)
+        ) {
+            // When invoice is marked as received or paid, we ignore the hold TLC timeout and only
             // remove the TLC when it actually expires. Once it is close enough to expiry,
             // the live ChannelActor removes it during periodic TLC maintenance.
             return;

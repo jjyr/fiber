@@ -2283,14 +2283,24 @@ where
         }
 
         if matches!(remove_reason, RemoveTlcReason::RemoveTlcFulfill(_)) {
-            if tlc_info.is_received()
-                && tlc_info.forwarding_tlc.is_none()
-                && !was_waiting_forward
-                && self.store.get_invoice(&tlc_info.payment_hash).is_some()
-            {
-                self.store
-                    .update_invoice_status(&tlc_info.payment_hash, CkbInvoiceStatus::Paid)
-                    .expect("update invoice status failed");
+            if tlc_info.is_received() && tlc_info.forwarding_tlc.is_none() && !was_waiting_forward {
+                if let Some(invoice) = self.store.get_invoice(&tlc_info.payment_hash) {
+                    let has_remaining_mpp_shards = invoice.allow_mpp()
+                        && (has_pending_tlc_for_payment_hash(
+                            &self.store,
+                            state,
+                            tlc_info.payment_hash,
+                        ) || self
+                            .store
+                            .get_payment_hold_tlcs(tlc_info.payment_hash)
+                            .iter()
+                            .any(|h| !(h.channel_id == state.id && h.tlc_id == tlc_info.id())));
+                    if !has_remaining_mpp_shards {
+                        self.store
+                            .update_invoice_status(&tlc_info.payment_hash, CkbInvoiceStatus::Paid)
+                            .expect("update invoice status failed");
+                    }
+                }
             }
             let retain_invoice_preimage = self.store.has_invoice_preimage(&tlc_info.payment_hash)
                 && self.store.get_invoice_status(&tlc_info.payment_hash)
@@ -9600,6 +9610,7 @@ impl ChannelActorState {
             }
             _ => false,
         };
+        let previous_state = self.state;
         let flags = match self.state {
             // Starting transaction collaboration
             ChannelState::NegotiatingFunding(NegotiatingFundingFlags::INIT_SENT)
@@ -9730,6 +9741,8 @@ impl ChannelActorState {
                                 StopReason::AbortFundingWithDetail(abort_reason),
                             )))
                             .expect("myself alive");
+                    } else if matches!(previous_state, ChannelState::NegotiatingFunding(_)) {
+                        self.state = previous_state;
                     }
                     return Ok(());
                 }
