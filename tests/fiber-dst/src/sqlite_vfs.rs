@@ -182,6 +182,7 @@ struct DiskState {
     retired_shm_regions: Vec<Box<[u8]>>,
     active_shm_handles: u32,
     power_loss_active: bool,
+    power_loss_count: u64,
     pending_power_loss: Option<(bool, u64)>,
     /// Last partial `-wal` write produced by `DiskFault::TornWrite`, re-applied after
     /// `complete_power_loss` restores synced bytes so SQLite's real WAL recovery validates
@@ -724,11 +725,16 @@ impl SimulatedDisk {
         Ok((wal_existed, dirty_bytes))
     }
 
+    pub fn power_loss_count(&self) -> u64 {
+        lock(&self.0.state).power_loss_count
+    }
+
     /// Finish a simulated abrupt power loss after the owning host/connection has been dropped:
     /// restore tracked files from their last `xSync` or initial main DB image and remove `-shm`.
     /// Returns `(wal_existed_pre_crash, unsynced_bytes_discarded)`.
     pub fn complete_power_loss(&self) -> Result<(bool, u64), String> {
         let mut state = lock(&self.0.state);
+        state.power_loss_count = state.power_loss_count.saturating_add(1);
         let wal_path = state
             .wal_path
             .clone()
@@ -1339,12 +1345,16 @@ thread_local! {
     static IN_SIMULATION_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) struct DriverFaultGuard;
+pub(crate) struct DriverFaultGuard {
+    _suppress_marks: fnn::simulation::MarkSuppressionGuard,
+}
 
 impl DriverFaultGuard {
     pub(crate) fn new() -> Self {
         DRIVER_FAULT_SUPPRESS_DEPTH.with(|depth| depth.set(depth.get() + 1));
-        Self
+        Self {
+            _suppress_marks: fnn::simulation::MarkSuppressionGuard::new(),
+        }
     }
 }
 
@@ -1367,6 +1377,25 @@ pub(crate) fn allow_faults_for_step<R>(f: impl FnOnce() -> R) -> R {
         old
     });
     let _guard = StepGuard(prev);
+    fnn::simulation::with_marks_enabled(f)
+}
+
+/// Temporarily suppress VFS fault injection and `sim_mark!` recording even when invoked from
+/// inside `world.step()` (e.g. `Host::run`'s post-open `RecoveryEquivalenceChecker`).
+pub(crate) fn with_driver_inspection<R>(f: impl FnOnce() -> R) -> R {
+    struct StepGuard(bool);
+    impl Drop for StepGuard {
+        fn drop(&mut self) {
+            IN_SIMULATION_STEP.with(|flag| flag.set(self.0));
+        }
+    }
+    let _fault_guard = DriverFaultGuard::new();
+    let prev = IN_SIMULATION_STEP.with(|flag| {
+        let old = flag.get();
+        flag.set(false);
+        old
+    });
+    let _step_guard = StepGuard(prev);
     f()
 }
 

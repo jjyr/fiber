@@ -130,3 +130,97 @@ fn coverage_guided_fault_profile_matches_registered_swarm_probes() {
         "SWARM_COVERAGE_PROBES must contain at least one RelayCrashStorm-guided probe"
     );
 }
+
+#[test]
+fn mark_guard_enforces_expect_hit_and_expect_not_hit_inside_simulation() {
+    fnn::simulation::run(1234, || Some(1_700_000_000_000), || {
+        let hit_guard = super::MarkGuard::expect_hit("test:branch_a");
+        let not_hit_guard = super::MarkGuard::expect_not_hit("test:branch_b");
+        fnn::sim_mark!("test:branch_a");
+        hit_guard.finish().expect("branch_a must be recorded");
+        not_hit_guard.finish().expect("branch_b must remain unhit");
+
+        // Negative / sabotage checks: missing expected hit and unexpected hit must both fail.
+        let missing_hit = super::MarkGuard::expect_hit("test:never_called");
+        assert!(
+            missing_hit.finish().is_err(),
+            "expect_hit must fail when production branch did not execute"
+        );
+        let unexpected_hit = super::MarkGuard::expect_not_hit("test:branch_a");
+        fnn::sim_mark!("test:branch_a");
+        assert!(
+            unexpected_hit.finish().is_err(),
+            "expect_not_hit must fail when forbidden branch executed"
+        );
+        assert_eq!(fnn::simulation::mark_count("test:branch_a"), 2);
+    });
+}
+
+#[test]
+fn store_all_prefix_invariants_reject_orphan_and_mismatched_rows() {
+    use fiber_store::backend::{BatchWriter, StorageBackend};
+    use fnn::fiber_types::schema::{
+        CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX, CKB_INVOICE_STATUS_PREFIX, INVOICE_PREIMAGE_PREFIX,
+    };
+    use fnn::fiber_types::Hash256;
+    use fnn::store::open_store;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = open_store(dir.path().join("db")).expect("open store");
+    fnn::simulation::verify_all_store_invariants(&store).expect("empty store is valid");
+
+    // 1. Orphan CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX (49) without channel (0) must fail.
+    let fake_cid = Hash256::from([0xAA; 32]);
+    let k49 = [&[CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX][..], fake_cid.as_ref()].concat();
+    {
+        let mut batch = store.batch();
+        batch.put(&k49, [1u8, 2, 3]);
+        batch.commit();
+    }
+    let err49 = fnn::simulation::verify_all_store_invariants(&store)
+        .expect_err("orphan prefix 49 must be rejected");
+    assert!(
+        err49.contains("CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX (49)"),
+        "unexpected error: {err49}"
+    );
+    {
+        let mut batch = store.batch();
+        batch.delete(&k49);
+        batch.commit();
+    }
+    fnn::simulation::verify_all_store_invariants(&store).expect("cleaned store is valid");
+
+    // 2. Orphan CKB_INVOICE_STATUS_PREFIX (34) without CKB_INVOICE_PREFIX (32) must fail.
+    let fake_hash = Hash256::from([0xBB; 32]);
+    let k34 = [&[CKB_INVOICE_STATUS_PREFIX][..], fake_hash.as_ref()].concat();
+    {
+        let mut batch = store.batch();
+        batch.put(&k34, [0u8; 4]);
+        batch.commit();
+    }
+    let err34 = fnn::simulation::verify_all_store_invariants(&store)
+        .expect_err("orphan prefix 34 must be rejected");
+    assert!(
+        err34.contains("CKB_INVOICE_PREFIX (32) / CKB_INVOICE_STATUS_PREFIX (34)"),
+        "unexpected error: {err34}"
+    );
+    {
+        let mut batch = store.batch();
+        batch.delete(&k34);
+        batch.commit();
+    }
+
+    // 3. Dangling INVOICE_PREIMAGE_PREFIX (35) without invoice/preimage must fail.
+    let k35 = [&[INVOICE_PREIMAGE_PREFIX][..], fake_hash.as_ref()].concat();
+    {
+        let mut batch = store.batch();
+        batch.put(&k35, []);
+        batch.commit();
+    }
+    let err35 = fnn::simulation::verify_all_store_invariants(&store)
+        .expect_err("dangling prefix 35 must be rejected");
+    assert!(
+        err35.contains("INVOICE_PREIMAGE_PREFIX (35)"),
+        "unexpected error: {err35}"
+    );
+}

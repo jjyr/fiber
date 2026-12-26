@@ -2248,6 +2248,7 @@ where
         }
 
         if matches!(remove_reason, RemoveTlcReason::RemoveTlcFulfill(_)) {
+            crate::sim_mark!("channel:remove_tlc_fulfill_settled");
             if tlc_info.is_received()
                 && tlc_info.forwarding_tlc.is_none()
                 && !was_waiting_forward
@@ -2265,6 +2266,8 @@ where
             {
                 self.remove_preimage(tlc_info.payment_hash);
             }
+        } else {
+            crate::sim_mark!("channel:remove_tlc_fail_settled");
         }
 
         if tlc_info.is_offered() {
@@ -2450,6 +2453,7 @@ where
 
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         crate::simulation::after_force_close_broadcast(state.get_local_pubkey(), state.id).await;
+        crate::sim_mark!("channel:force_close_broadcast");
 
         state.update_state(ChannelState::ShuttingDown(
             ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION,
@@ -12497,6 +12501,7 @@ where
                 .expect(ASSUME_NETWORK_ACTOR_ALIVE);
             #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
             crate::simulation::after_coop_close_broadcast(state.get_local_pubkey(), state.id).await;
+            crate::sim_mark!("channel:coop_close_v2_broadcast");
         }
         Ok(())
     }
@@ -12589,6 +12594,7 @@ where
             ChannelActorMessage::Event(ChannelEvent::CheckActiveChannel)
         });
         state.validate_recovery_history_v2()?;
+        crate::sim_mark!("channel:reestablish_v2");
         state.notify_funding_tx(&self.network);
         let session = &state.session;
 
@@ -13236,6 +13242,7 @@ where
         state.resigning_outgoing_v2 = false;
         let replayed = std::mem::take(&mut state.replayed_tlc_updates_v2);
         self.store.insert_channel_actor_state(state.clone());
+        crate::sim_mark!("channel:commit_signed_outgoing");
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         crate::simulation::after_commitment_signed_persisted(state.get_local_pubkey(), state.id)
             .await;
@@ -13343,6 +13350,7 @@ where
         state.last_was_revoke = response.is_some();
         // Staging/signing is local; commit the accepted session before publishing its results.
         self.store.insert_channel_actor_state(state.clone());
+        crate::sim_mark!("channel:commit_signed_incoming");
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         if response.is_some() {
             if state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
@@ -13440,6 +13448,7 @@ where
         let Some((revocation, settlement)) = accepted else {
             return Ok(());
         };
+        crate::sim_mark!("channel:revoke_and_ack_v2");
         self.store.insert_channel_actor_state(state.clone());
         #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
         if state.tlc_state.offered_tlcs.tlcs.iter().any(|tlc| {
@@ -13532,6 +13541,7 @@ where
             }
         }
         if changed {
+            crate::sim_mark!("channel:retryable_tlc_applied");
             // Persist/sign the whole batch before reporting successful additions.
             if let Err(error) = self.handle_commitment_signed_command(myself, state).await {
                 tracing::error!(?error, channel_id = ?state.id, "Unable to sign V2 TLC batch");
@@ -14357,6 +14367,81 @@ impl ChannelActorState {
         if self.channel_signer.is_local() {
             self.signing_context.v2_nonce_pool.clear();
             self.signing_context.v2_commitment_points.clear();
+        }
+    }
+
+    /// TigerStyle paired storage invariant checks executed immediately before persisting and
+    /// immediately after loading a channel record (active in debug binaries and simulation builds;
+    /// skipped in `#[cfg(test)]` so synthetic unit-test fixtures need not mirror every counter, and
+    /// compiled out in non-simulation release builds).
+    #[cfg(all(any(debug_assertions, feature = "simulation"), not(test)))]
+    pub(crate) fn assert_storage_invariants(&self) {
+        if self.channel_signer.is_local() {
+            assert!(
+                self.signing_context.v2_nonce_pool.is_empty(),
+                "channel {}: local v2_nonce_pool must be cleared before storage",
+                self.id
+            );
+            assert!(
+                self.signing_context.v2_commitment_points.is_empty(),
+                "channel {}: local v2_commitment_points must be cleared before storage",
+                self.id
+            );
+        }
+        assert!(
+            self.to_local_amount
+                .checked_add(self.to_remote_amount)
+                .is_some(),
+            "channel {}: to_local_amount + to_remote_amount overflow",
+            self.id
+        );
+        assert!(
+            self.local_tlc_info.tlc_fee_proportional_millionths <= u128::from(u64::MAX),
+            "channel {}: local fee rate {} exceeds u64::MAX",
+            self.id,
+            self.local_tlc_info.tlc_fee_proportional_millionths
+        );
+        assert!(
+            self.tlc_state
+                .offered_tlcs
+                .tlcs
+                .iter()
+                .all(|t| t.id() < self.tlc_state.offered_tlcs.next_tlc_id),
+            "channel {}: offered TLC id >= next_tlc_id ({})",
+            self.id,
+            self.tlc_state.offered_tlcs.next_tlc_id
+        );
+        assert!(
+            self.tlc_state
+                .received_tlcs
+                .tlcs
+                .iter()
+                .all(|t| t.id() < self.tlc_state.received_tlcs.next_tlc_id),
+            "channel {}: received TLC id >= next_tlc_id ({})",
+            self.id,
+            self.tlc_state.received_tlcs.next_tlc_id
+        );
+        if self.state == ChannelState::ChannelReady {
+            let offered = self
+                .get_offered_tlc_balance()
+                .expect("channel offered TLC balance must not overflow");
+            let received = self
+                .get_received_tlc_balance()
+                .expect("channel received TLC balance must not overflow");
+            assert!(
+                offered <= self.to_local_amount,
+                "channel {}: offered TLC sum {} exceeds to_local_amount {}",
+                self.id,
+                offered,
+                self.to_local_amount
+            );
+            assert!(
+                received <= self.to_remote_amount,
+                "channel {}: received TLC sum {} exceeds to_remote_amount {}",
+                self.id,
+                received,
+                self.to_remote_amount
+            );
         }
     }
 }

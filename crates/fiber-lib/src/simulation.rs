@@ -48,6 +48,8 @@ struct Environment {
     musig2_nonce_reuses: Vec<([u8; 66], [u8; 32], [u8; 32])>,
     nonce_rotations: BTreeMap<(Hash256, Pubkey, u64, u8), u64>,
     hold_timers_armed: BTreeMap<(ActorId, Hash256, Hash256, u64), u64>,
+    marks: BTreeMap<&'static str, u64>,
+    marks_suppressed: u32,
 }
 
 struct Pause {
@@ -84,6 +86,8 @@ pub fn run<T>(seed: u64, clock: fn() -> Option<u64>, run: impl FnOnce() -> T) ->
             musig2_nonce_reuses: Vec::new(),
             nonce_rotations: BTreeMap::new(),
             hold_timers_armed: BTreeMap::new(),
+            marks: BTreeMap::new(),
+            marks_suppressed: 0,
         });
     });
     let _reset = Reset;
@@ -270,6 +274,120 @@ pub fn verify_attempt_channel_index(store: &Store) -> Result<(), String> {
 /// Verify secondary-index bijections (channel immutable/pubkey/outpoint & watchtower preimage).
 pub fn verify_store_index_bijections(store: &Store) -> Result<(), String> {
     store.simulation_verify_store_index_bijections()
+}
+
+/// RAII guard suppressing `sim_mark!` recording while harness/oracle code inspects production
+/// stores so driver reads never inflate `prod:*` coverage marks.
+pub struct MarkSuppressionGuard {
+    active: bool,
+}
+
+impl MarkSuppressionGuard {
+    /// Suppress `sim_mark!` recording until this guard is dropped.
+    pub fn new() -> Self {
+        let active = ENVIRONMENT.with_borrow_mut(|environment| {
+            if let Some(env) = environment.as_mut() {
+                env.marks_suppressed = env.marks_suppressed.saturating_add(1);
+                true
+            } else {
+                false
+            }
+        });
+        Self { active }
+    }
+}
+
+impl Default for MarkSuppressionGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MarkSuppressionGuard {
+    fn drop(&mut self) {
+        if self.active {
+            ENVIRONMENT.with_borrow_mut(|environment| {
+                if let Some(env) = environment.as_mut() {
+                    env.marks_suppressed = env.marks_suppressed.saturating_sub(1);
+                }
+            });
+        }
+    }
+}
+
+/// Temporarily re-enable `sim_mark!` recording for the duration of `f` (used by `allow_faults_for_step`
+/// while real simulated hosts execute inside `world.step()`, even though `Harness` holds a driver guard).
+pub fn with_marks_enabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0 {
+                ENVIRONMENT.with_borrow_mut(|environment| {
+                    if let Some(env) = environment.as_mut() {
+                        env.marks_suppressed = prev;
+                    }
+                });
+            }
+        }
+    }
+    let prev = ENVIRONMENT.with_borrow_mut(|environment| {
+        environment.as_mut().map(|env| {
+            let old = env.marks_suppressed;
+            env.marks_suppressed = 0;
+            old
+        })
+    });
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Record one execution of a production branch mark (`sim_mark!`).
+/// No-op when called outside an active simulation run or while a [`MarkSuppressionGuard`] is held.
+pub fn record_mark(name: &'static str) {
+    ENVIRONMENT.with_borrow_mut(|environment| {
+        if let Some(env) = environment.as_mut() {
+            if env.marks_suppressed == 0 {
+                let entry = env.marks.entry(name).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
+    });
+}
+
+/// Return the current hit count for production branch mark `name` in the active simulation.
+pub fn mark_count(name: &str) -> u64 {
+    ENVIRONMENT.with_borrow(|environment| {
+        environment
+            .as_ref()
+            .and_then(|env| env.marks.get(name).copied())
+            .unwrap_or(0)
+    })
+}
+
+/// Snapshot all production branch mark counts recorded during the active simulation.
+pub fn snapshot_marks() -> BTreeMap<&'static str, u64> {
+    ENVIRONMENT.with_borrow(|environment| {
+        environment
+            .as_ref()
+            .map(|env| env.marks.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// Verify cross-prefix invariants across all persisted SQLite prefixes in `store`.
+pub fn verify_all_store_invariants(store: &Store) -> Result<(), String> {
+    store.simulation_verify_all_store_invariants()
+}
+
+/// Return a canonical blake2b digest of every persisted `(key, value)` row in `store`'s namespace.
+pub fn canonical_kv_digest(store: &Store) -> String {
+    store.simulation_canonical_kv_digest()
+}
+
+/// Return a logical view digest of `store` (decoded channels, sessions, attempts, invoices,
+/// hold TLCs, watchtower channels) for crash-recovery equivalence checks.
+pub fn store_logical_digest(store: &Store) -> String {
+    store.simulation_store_logical_digest()
 }
 
 /// Return all persisted invoice statuses sorted by payment hash.

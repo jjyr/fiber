@@ -1620,6 +1620,7 @@ where
         attempt: &mut Attempt,
     ) -> Result<(), Error> {
         assert!(attempt.is_retrying());
+        crate::sim_mark!("payment:attempt_failed_retry");
 
         if attempt.last_error.as_ref().is_some_and(|e| !e.is_empty()) {
             let amount = session.retry_amount(attempt).ok_or_else(|| {
@@ -1876,6 +1877,9 @@ where
             return Err(Error::SendPaymentError(error));
         }
 
+        if result.len() > 1 {
+            crate::sim_mark!("payment:mpp_split_planned");
+        }
         for attempt in &result {
             session.append_attempt(attempt.clone());
         }
@@ -2512,6 +2516,7 @@ where
         if !already_processed {
             match reason {
                 RemoveTlcReason::RemoveTlcFulfill(fulfill) => {
+                    crate::sim_mark!("payment:attempt_succeeded");
                     self.network_graph
                         .write()
                         .await
@@ -2531,6 +2536,7 @@ where
                     }
                 }
                 RemoveTlcReason::RemoveTlcFail(reason) => {
+                    crate::sim_mark!("payment:attempt_removed_fail");
                     let (tlc_error, route_index) = if let Some(local_error) = local_error {
                         (local_error.clone(), None)
                     } else {

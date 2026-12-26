@@ -47,6 +47,8 @@ pub(crate) struct Harness {
     channel_id_cache: RefCell<ChannelIdCache>,
     pub(crate) recorded_hold_deadlines: RefCell<BTreeMap<(usize, Hash256, Hash256, u64), u64>>,
     pub(crate) hold_deadline_audit_watermarks: RefCell<BTreeMap<usize, (u64, u64)>>,
+    last_store_audit_write_ops: RefCell<Vec<u64>>,
+    last_wt_audit_write_ops: RefCell<Vec<u64>>,
     pub(crate) links: BTreeMap<(usize, usize), LinkControl>,
     pub(crate) chain: SimulatedChain,
     pub(crate) chain_access: Vec<SimulatedChainAccess>,
@@ -341,6 +343,8 @@ impl Harness {
             channel_id_cache: RefCell::default(),
             recorded_hold_deadlines: RefCell::default(),
             hold_deadline_audit_watermarks: RefCell::default(),
+            last_store_audit_write_ops: RefCell::new(vec![0; count]),
+            last_wt_audit_write_ops: RefCell::new(vec![0; count]),
             links,
             chain,
             chain_access,
@@ -421,6 +425,70 @@ impl Harness {
         // `LivenessOracle` has already drained all holds).
         if self.step_count.is_multiple_of(16) && !self.recorded_hold_deadlines.borrow().is_empty() {
             crate::oracle::HoldDeadlinePreservationOracle::audit(self)?;
+        }
+        self.audit_midrun_storage_and_recovery()?;
+        Ok(())
+    }
+
+    /// Continuous mid-run cross-prefix SQLite verification (sampled every 64 writes per node
+    /// across root stores, hosted tenant namespaces, and external watchtower stores).
+    fn audit_midrun_storage_and_recovery(&self) -> Result<()> {
+        const MIDRUN_STORE_AUDIT_WRITE_STRIDE: u64 = 64;
+        let _fault_guard = crate::sqlite_vfs::DriverFaultGuard::new();
+
+        for (node, name) in NAMES.iter().enumerate().take(self.peers.len()) {
+            if !self.node_available(node) || self.disks[node].fatal_hit().is_some() {
+                continue;
+            }
+            let write_ops = self.disks[node].write_ops();
+            let last = self.last_store_audit_write_ops.borrow()[node];
+            if write_ops.saturating_sub(last) < MIDRUN_STORE_AUDIT_WRITE_STRIDE {
+                continue;
+            }
+            self.last_store_audit_write_ops.borrow_mut()[node] = write_ops;
+            let store = self.store(node)?;
+            simulation::verify_all_store_invariants(&store).map_err(|err| {
+                anyhow!(
+                    "MidRunStorageChecker: node {name} violated cross-prefix store invariants at write_ops={write_ops}: {err}",
+                )
+            })?;
+            for ns in store.hosted_tenant_namespaces() {
+                let tstore = store.namespaced(ns.clone());
+                simulation::verify_all_store_invariants(&tstore).map_err(|err| {
+                    anyhow!(
+                        "MidRunStorageChecker: node {name} tenant {ns:?} violated cross-prefix store invariants at write_ops={write_ops}: {err}",
+                    )
+                })?;
+            }
+        }
+        if let Some(towers) = &self.watchtowers {
+            for (idx, tower) in towers.iter().enumerate().take(self.peers.len()) {
+                if tower.mode != TowerMode::External {
+                    continue;
+                }
+                let Some(disk) = self.watchtower_disks.get(idx).or_else(|| {
+                    (self.watchtower_disks.len() == 1).then(|| &self.watchtower_disks[0])
+                }) else {
+                    continue;
+                };
+                if disk.fatal_hit().is_some() {
+                    continue;
+                }
+                let write_ops = disk.write_ops();
+                let last = self.last_wt_audit_write_ops.borrow()[idx];
+                if write_ops.saturating_sub(last) < MIDRUN_STORE_AUDIT_WRITE_STRIDE {
+                    continue;
+                }
+                self.last_wt_audit_write_ops.borrow_mut()[idx] = write_ops;
+                if let Some(tstore) = tower.store.borrow().clone() {
+                    simulation::verify_all_store_invariants(&tstore).map_err(|err| {
+                        anyhow!(
+                            "MidRunStorageChecker: external watchtower {} violated store invariants at write_ops={write_ops}: {err}",
+                            tower.name()
+                        )
+                    })?;
+                }
+            }
         }
         Ok(())
     }
@@ -691,14 +759,18 @@ impl Harness {
 
     pub(crate) fn crash(&mut self, node: usize) {
         self.note(format_args!("crash {}", NAMES[node]));
-        // Snapshot active hold-TLC deadlines before tearing down the node so
-        // `HoldDeadlinePreservationOracle` can verify restart preserves original deadlines.
-        // Skip reading `live.store` when a fatal SQLite fault already poisoned its mutex;
-        // `stop_after_sqlite_fault` snapshots the clean reopened DB right after `disks[node].clear()`.
+        // Snapshot active hold-TLC deadlines and clean-crash logical digest before tearing down
+        // the node so `HoldDeadlinePreservationOracle` and `RecoveryEquivalenceChecker` can verify
+        // restart fidelity without touching SQLite before the real node boots.
+        let mut pre_crash_expectation: Option<(String, u64)> = None;
         if !self.nodes.borrow()[node].storage_failed && self.disks[node].fatal_hit().is_none() {
             let _fault_guard = crate::sqlite_vfs::DriverFaultGuard::new();
             if let Some(live) = self.nodes.borrow()[node].node.as_ref() {
                 use fnn::fiber::channel::ChannelActorStateStore;
+                pre_crash_expectation = Some((
+                    simulation::store_logical_digest(&live.store),
+                    self.disks[node].power_loss_count(),
+                ));
                 let mut deadlines = self.recorded_hold_deadlines.borrow_mut();
                 for (payment_hash, hold_tlcs) in live.store.get_node_hold_tlcs() {
                     for hold in hold_tlcs {
@@ -732,6 +804,7 @@ impl Harness {
             slot.pending_channels.clear();
             slot.broadcasts.clear();
             slot.storage_failed = false;
+            slot.pre_crash_recovery_expectation = pre_crash_expectation;
             std::mem::take(&mut slot.connected)
         };
         if let Some(towers) = &self.watchtowers {

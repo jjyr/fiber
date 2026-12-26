@@ -50,8 +50,22 @@ fn emit_fixture_trace() {
     } else {
         panic!("unknown replay fixture {case}");
     };
-    let trace = fiber_dst::run(scenario, seed).expect("run replay fixture");
-    fs::write(path, trace.join("\n")).expect("write fixture trace");
+    let output = fiber_dst::run_with_report(scenario, seed).expect("run replay fixture");
+    let mut payload = output.trace.join("\n");
+    payload.push_str(&format!(
+        "\n__STATE_DIGEST__={}\n__TRACE_DIGEST__={}\n__PROD_MARKS__={}",
+        output.report.state_digest,
+        output.report.trace_digest,
+        output
+            .report
+            .coverage
+            .iter()
+            .filter(|(k, v)| k.starts_with("prod:") && **v > 0)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    ));
+    fs::write(path, payload).expect("write fixture trace");
 }
 
 fn run_fixture(case: &str, seed: &str) -> String {
@@ -109,6 +123,14 @@ fn continuous_chaos_replays_funding_and_relay_crashes_peer_faults_and_force_clos
         "watchtower mode BuiltIn",
         "random reconciled workload=32",
         "recovery_probes=4",
+        "__STATE_DIGEST__=",
+        "__TRACE_DIGEST__=",
+        "prod:channel:commit_signed_outgoing=",
+        "prod:channel:revoke_and_ack_v2=",
+        "prod:channel:reestablish_v2=",
+        "prod:channel:force_close_broadcast=",
+        "prod:payment:attempt_succeeded=",
+        "prod:watchtower:settlement_tx_built=",
     ] {
         assert!(trace.contains(marker), "missing chaos milestone {marker}");
     }

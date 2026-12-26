@@ -4338,6 +4338,7 @@ async fn verify_and_save_broadcast_message<S: GossipMessageStore>(
                 let _ = verify_channel_announcement(channel_announcement, &on_chain_info, store)
                     .await?;
                 if !on_chain_info.is_live {
+                    crate::sim_mark!("gossip:stale_channel_announcement_pruned");
                     return Err(VerifyBroadcastMessageError::StaleChannelAnnouncement(
                         on_chain_info.timestamp,
                         format!(
@@ -4350,6 +4351,7 @@ async fn verify_and_save_broadcast_message<S: GossipMessageStore>(
                     on_chain_info.timestamp,
                     channel_announcement.clone(),
                 );
+                crate::sim_mark!("gossip:channel_announcement_verified");
                 (on_chain_info.timestamp, true)
             }
         }
@@ -4357,6 +4359,7 @@ async fn verify_and_save_broadcast_message<S: GossipMessageStore>(
             let already_saved = verify_channel_update(channel_update, store)?;
             if !already_saved {
                 store.save_channel_update(channel_update.clone());
+                crate::sim_mark!("gossip:channel_update_verified");
             }
             (channel_update.timestamp, !already_saved)
         }

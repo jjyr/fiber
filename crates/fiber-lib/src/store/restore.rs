@@ -44,6 +44,7 @@ fn mark_stale_channels(store: &Store) {
     for mut channel in store.get_all_channel_states() {
         if channel.is_risk_of_penalty() {
             channel.update_state(ChannelState::Stale);
+            crate::sim_mark!("store:restore_channel_marked_stale");
             store.insert_channel_actor_state(channel);
         }
     }

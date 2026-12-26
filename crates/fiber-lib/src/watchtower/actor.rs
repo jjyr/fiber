@@ -558,6 +558,7 @@ async fn check_watch_channel_on_chain<S: WatchtowerStore>(
                                                                 .await
                                                             {
                                                                 Ok(tx_hash) => {
+                                                                    crate::sim_mark!("watchtower:revoked_commitment_swept");
                                                                     info!("Revocation tx: {:?} sent, tx_hash: {:?}", tx, tx_hash);
                                                                     #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
                                                                     crate::simulation::after_watchtower_tx_sent(channel_data.channel_id).await;
@@ -1512,6 +1513,7 @@ async fn try_settle_commitment_tx<S: WatchtowerStore>(
                     .map_err(|error| error.to_string())
                     {
                         Ok(Some(tx)) => {
+                            crate::sim_mark!("watchtower:settlement_tx_built");
                             let is_local_signer = channel_data.local_settlement_key.is_some();
                             match ckb_client.send_transaction(tx.data().into(), None).await {
                                 Ok(tx_hash) => {
@@ -4058,6 +4060,7 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
             request_id: _derived_request_id,
             content: awaiting,
         } => {
+            crate::sim_mark!("watchtower:external_signing_requested");
             let now_ms = crate::now_timestamp_as_millis_u64();
             let (node_active, global_active, node_retry_after_ms) = if existing_request_id.is_none()
             {

@@ -918,6 +918,11 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         .chain(driver.runtime.watchtower_disks.iter())
                         .fold(0u8, |mask, disk| mask | disk.hit_fault_mask()),
                 );
+                for (mark, count) in fnn::simulation::snapshot_marks() {
+                    if count > 0 {
+                        driver.coverage.hit_n(format!("prod:{mark}"), count);
+                    }
+                }
                 *state_digest_cell.borrow_mut() =
                     crate::oracle::compute_state_digest(&driver.runtime);
                 Ok(())

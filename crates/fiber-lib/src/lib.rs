@@ -47,6 +47,25 @@ pub mod rpc;
 pub mod signing;
 #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
 pub mod simulation;
+
+/// Zero-overhead production branch coverage mark (inspired by TigerBeetle `marks.zig`).
+///
+/// Compiles to a no-op outside `feature = "simulation"` native builds, so release binaries pay
+/// zero code size and zero runtime cost while DST fixtures and Swarm runs verify that real
+/// production branches actually executed.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+#[macro_export]
+macro_rules! sim_mark {
+    ($name:literal) => {
+        $crate::simulation::record_mark($name);
+    };
+}
+
+#[cfg(not(all(feature = "simulation", not(target_arch = "wasm32"))))]
+#[macro_export]
+macro_rules! sim_mark {
+    ($name:literal) => {};
+}
 pub mod store;
 #[cfg(feature = "watchtower")]
 pub mod watchtower;

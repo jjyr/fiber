@@ -1577,7 +1577,10 @@ impl<S: CchOrderStore> CchState<S> {
         };
 
         match self.store.complete_send_btc_order_creation(order.clone()) {
-            Ok(()) => Ok(order),
+            Ok(()) => {
+                crate::sim_mark!("cch:send_btc_order_created");
+                Ok(order)
+            }
             Err(CchStoreError::Duplicated(_)) => {
                 let existing = self.store.get_cch_order(&payment_hash)?;
                 self.ensure_send_btc_request_matches_order(&creation.btc_pay_req, &existing)?;
@@ -2067,7 +2070,10 @@ impl<S: CchOrderStore> CchState<S> {
             .store
             .complete_receive_btc_order_creation(order.clone())
         {
-            Ok(()) => Ok(order),
+            Ok(()) => {
+                crate::sim_mark!("cch:receive_btc_order_created");
+                Ok(order)
+            }
             Err(CchStoreError::Duplicated(_)) => {
                 let existing = self.store.get_cch_order(&creation.payment_hash)?;
                 self.ensure_receive_btc_request_matches_order(&creation.fiber_pay_req, &existing)?;

@@ -29,6 +29,58 @@ use fnn::watchtower::WatchtowerStore;
 use crate::harness::Harness;
 use crate::host::NAMES;
 
+/// Scoped production branch assertion backed by `fnn::sim_mark!` (inspired by TigerBeetle
+/// `src/testing/marks.zig`).
+///
+/// Captures the mark's hit count at creation and verifies at [`MarkGuard::finish`] that the
+/// corresponding production branch inside `crates/fiber-lib` executed at least once
+/// (`expect_hit`) or never executed (`expect_not_hit`).
+#[derive(Debug)]
+pub struct MarkGuard {
+    name: &'static str,
+    start_count: u64,
+    expect_hit: bool,
+}
+
+impl MarkGuard {
+    /// Assert that production branch `sim_mark!(name)` executes at least once before `finish()`.
+    pub fn expect_hit(name: &'static str) -> Self {
+        Self {
+            name,
+            start_count: simulation::mark_count(name),
+            expect_hit: true,
+        }
+    }
+
+    /// Assert that production branch `sim_mark!(name)` does NOT execute before `finish()`.
+    pub fn expect_not_hit(name: &'static str) -> Self {
+        Self {
+            name,
+            start_count: simulation::mark_count(name),
+            expect_hit: false,
+        }
+    }
+
+    /// Check the mark expectation against hits recorded since creation.
+    pub fn finish(self) -> Result<()> {
+        let delta = simulation::mark_count(self.name).saturating_sub(self.start_count);
+        if self.expect_hit {
+            ensure!(
+                delta > 0,
+                "MarkGuard: expected production mark '{}' to be hit, but count delta was 0",
+                self.name
+            );
+        } else {
+            ensure!(
+                delta == 0,
+                "MarkGuard: expected production mark '{}' NOT to be hit, but count delta was {delta}",
+                self.name
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Armed-vs-fired telemetry for one injectable fault or pause class.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct FaultTelemetry {
@@ -202,6 +254,14 @@ pub(crate) struct CoverageTracker {
 impl CoverageTracker {
     pub(crate) fn hit(&self, key: impl Into<String>) {
         *self.hits.borrow_mut().entry(key.into()).or_insert(0) += 1;
+    }
+
+    pub(crate) fn hit_n(&self, key: impl Into<String>, delta: u64) {
+        if delta > 0 {
+            let mut hits = self.hits.borrow_mut();
+            let entry = hits.entry(key.into()).or_insert(0);
+            *entry = entry.saturating_add(delta);
+        }
     }
 
     /// Read a branch counter without taking a snapshot of the complete report.
@@ -378,6 +438,10 @@ pub(crate) fn compute_state_digest(harness: &Harness) -> String {
                     w.pending_remote_settlement_data.tlcs.len(),
                 ));
             }
+            summary.push_str(&format!(
+                "  online_db_kv:{}\n",
+                simulation::canonical_kv_digest(&store)
+            ));
             for tenant_ns in store.hosted_tenant_namespaces() {
                 summary.push_str(&format!("  tenant_ns:{tenant_ns:?}\n"));
                 let tstore = store.namespaced(tenant_ns);
@@ -409,6 +473,10 @@ pub(crate) fn compute_state_digest(harness: &Harness) -> String {
                 for (inv_hash, inv_status) in simulation::all_invoice_statuses(&tstore) {
                     summary.push_str(&format!("    tinv:{inv_hash:?} st:{inv_status:?}\n"));
                 }
+                summary.push_str(&format!(
+                    "    online_tenant_db_kv:{}\n",
+                    simulation::canonical_kv_digest(&tstore)
+                ));
             }
             if harness.lsp_node == Some(node) {
                 let lsp_meta = store.namespaced(NodeNamespace::lsp_metadata());
@@ -2137,12 +2205,8 @@ fn audit_store_scope(
             );
         }
     }
-    simulation::verify_payment_hash_index(store)
-        .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} payment-hash index: {err}"))?;
-    simulation::verify_attempt_channel_index(store)
-        .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} attempt-channel index: {err}"))?;
-    simulation::verify_store_index_bijections(store)
-        .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} store index bijection: {err}"))?;
+    simulation::verify_all_store_invariants(store)
+        .map_err(|err| anyhow::anyhow!("ConsistencyOracle: {label} store invariants: {err}"))?;
     audit_cch_orders(store, Some(store), label)?;
     audit_payment_sessions_no_invalid_onion(store, label)?;
     audit_no_orphan_hold_tlcs(store, &all_channels, label)?;
@@ -3181,6 +3245,14 @@ impl StorageIntegrityOracle {
                     &format!("watchtower {}", tower.name()),
                     full_check,
                 )?;
+                if let Some(tstore) = tower.store.borrow().clone() {
+                    simulation::verify_all_store_invariants(&tstore).map_err(|err| {
+                        anyhow::anyhow!(
+                            "StorageIntegrityOracle: external watchtower {} store invariants: {err}",
+                            tower.name()
+                        )
+                    })?;
+                }
             }
         }
         if let Some(lsp_node) = harness.lsp_node {

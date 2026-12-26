@@ -211,6 +211,10 @@ pub(crate) struct Slot {
     pub ready_channels: BTreeSet<Hash256>,
     pub received_announcement_signatures: BTreeSet<(usize, Hash256)>,
     pub sent_announcement_signatures: Vec<AnnouncementSignatureEvent>,
+    /// `(logical_digest, power_loss_count)` captured on clean crash before node teardown so
+    /// `Host::run` can verify cold-reopen crash-recovery equivalence right after
+    /// `open_store_with_migration` (before any actor writes) without touching SQLite before boot.
+    pub pre_crash_recovery_expectation: Option<(String, u64)>,
 }
 
 pub(crate) struct Node {
@@ -805,6 +809,41 @@ impl Host {
             Box::new(|_| {}),
         )
         .map_err(|error| anyhow!(error))?;
+        // RecoveryEquivalenceChecker (`ManifestChecker` analog): runs right after the real node
+        // performs SQLite WAL recovery & migrations and BEFORE any actor writes a single byte.
+        crate::sqlite_vfs::with_driver_inspection(|| -> Result<()> {
+            fnn::simulation::verify_all_store_invariants(&store).map_err(|err| {
+                anyhow!(
+                    "RecoveryEquivalenceChecker: node {} root store violated invariants immediately after open: {err}",
+                    NAMES[self.index]
+                )
+            })?;
+            for ns in store.hosted_tenant_namespaces() {
+                let tstore = store.namespaced(ns.clone());
+                fnn::simulation::verify_all_store_invariants(&tstore).map_err(|err| {
+                    anyhow!(
+                        "RecoveryEquivalenceChecker: node {} tenant {ns:?} violated invariants immediately after open: {err}",
+                        NAMES[self.index]
+                    )
+                })?;
+            }
+            let expected = self.nodes.borrow_mut()[self.index]
+                .pre_crash_recovery_expectation
+                .take();
+            if let Some((expected_digest, pre_crash_power_losses)) = expected {
+                if self.disk.power_loss_count() == pre_crash_power_losses
+                    && self.disk.fatal_hit().is_none()
+                {
+                    let actual_digest = fnn::simulation::store_logical_digest(&store);
+                    anyhow::ensure!(
+                        actual_digest == expected_digest,
+                        "RecoveryEquivalenceChecker: node {} post-open logical digest {actual_digest} != pre-crash digest {expected_digest}",
+                        NAMES[self.index]
+                    );
+                }
+            }
+            Ok(())
+        })?;
         let store_change_port = Arc::new(fnn::store::store_impl::StoreChangePort::default());
         {
             let port = store_change_port.clone();
