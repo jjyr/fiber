@@ -178,6 +178,7 @@ where
             &invoice,
             already_fulfilled_count,
             already_fulfilled_amount,
+            include_already_fulfilled,
         );
         if self.tlcs.is_empty() {
             return rejected;
@@ -276,9 +277,14 @@ where
         invoice: &CkbInvoice,
         already_fulfilled_count: usize,
         already_fulfilled_amount: u128,
+        allow_partial_after_received: bool,
     ) -> Vec<TlcSettlement> {
         if invoice.allow_mpp() {
-            self.leave_just_fulfilled_tlcs_for_mpp_invoice(invoice, already_fulfilled_amount)
+            self.leave_just_fulfilled_tlcs_for_mpp_invoice(
+                invoice,
+                already_fulfilled_amount,
+                allow_partial_after_received,
+            )
         } else {
             self.leave_just_fulfilled_tlcs_for_non_mpp_invoice(invoice, already_fulfilled_count)
         }
@@ -288,6 +294,7 @@ where
         &mut self,
         invoice: &CkbInvoice,
         already_fulfilled_amount: u128,
+        allow_partial_after_received: bool,
     ) -> Vec<TlcSettlement> {
         let Some(first_tlc) = self.tlcs.first() else {
             return Vec::new();
@@ -312,8 +319,10 @@ where
             }
         }
 
-        // If not fulfilled, clear tlcs and return empty settlements.
-        if accumulated_amount < total_amount {
+        // If not fulfilled, clear tlcs and return empty settlements — UNLESS the invoice is
+        // already `Received` with a known preimage (settlement already started and earlier
+        // fulfilled shards may already have been removed from `received_tlcs.tlcs`).
+        if accumulated_amount < total_amount && !allow_partial_after_received {
             self.tlcs.clear();
             Vec::new()
         } else {
@@ -382,16 +391,7 @@ where
             }
             CkbInvoiceStatus::Expired => Err(TlcErrorCode::InvoiceExpired),
             CkbInvoiceStatus::Cancelled => Err(TlcErrorCode::InvoiceCancelled),
-            CkbInvoiceStatus::Paid => {
-                if self.allow_received_invoice
-                    && invoice.allow_mpp()
-                    && self.store.get_preimage(&self.payment_hash).is_some()
-                {
-                    Ok(())
-                } else {
-                    Err(TlcErrorCode::HoldTlcTimeout)
-                }
-            }
+            CkbInvoiceStatus::Paid => Err(TlcErrorCode::HoldTlcTimeout),
         }
     }
 

@@ -8,7 +8,7 @@ use fnn::ckb::contracts::TypeIDResolver;
 #[cfg(debug_assertions)]
 use fnn::ckb::contracts::{get_cell_deps, Contract};
 use fnn::ckb::{contracts::try_init_contracts_context, CkbChainActor};
-use fnn::event_handler::forward_event_to_client;
+use fnn::event_handler::forward_event_to_client_with_retry;
 #[cfg(feature = "lsp")]
 use fnn::fiber::network::PublicNetworkCommand;
 use fnn::fiber::{
@@ -488,9 +488,11 @@ async fn run_node(
                                         }
                                     }
                                     if let Some(watchtower_client) = watchtower_client.as_ref() {
-                                        if let Err(err) =
-                                            forward_event_to_client(event.clone(), watchtower_client)
-                                                .await
+                                        if let Err(err) = forward_event_to_client_with_retry(
+                                            event.clone(),
+                                            watchtower_client,
+                                        )
+                                        .await
                                         {
                                             error!(
                                                 "Failed to forward event to standalone watchtower: {}",

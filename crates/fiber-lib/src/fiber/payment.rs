@@ -1434,8 +1434,21 @@ where
                     session.last_error
                 );
 
-                // Durable admissions still await AddTlcResult or closed-Add completion.
-                if !state.pending_add_results.is_empty() {
+                // Durable admissions still await AddTlcResult or closed-Add completion,
+                // or a scheduled retry timer is already armed.
+                if !state.pending_add_results.is_empty() || state.retry_send_payment_count > 0 {
+                    return;
+                }
+                // Re-arm any orphaned unowned Retrying attempt whose timer was lost across crash.
+                let orphaned_retrying: Vec<u64> = session
+                    .attempts()
+                    .filter(|a| a.is_retrying() && !self.channel_owns_attempt(a))
+                    .map(|a| a.id)
+                    .collect();
+                if !orphaned_retrying.is_empty() {
+                    for attempt_id in orphaned_retrying {
+                        self.register_payment_retry(myself.clone(), state, Some(attempt_id));
+                    }
                     return;
                 }
                 // The tlc may stuck due to the channel is down

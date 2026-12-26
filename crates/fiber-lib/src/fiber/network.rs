@@ -10051,11 +10051,12 @@ where
                                     );
                                 }
                                 ChannelState::AwaitingTxSignatures(_)
-                                    if state.ephemeral_config.external_funding.signed_submitted
-                                        && state.funding_tx_confirmed_at.is_some()
+                                    if state.funding_tx_confirmed_at.is_some()
                                         && state.latest_commitment_transaction().is_some() =>
                                 {
-                                    debug!("Handling force shutdown after early external funding confirmation");
+                                    debug!(
+                                        "Handling force shutdown after early funding confirmation"
+                                    );
                                 }
                                 _ => {
                                     let error = Error::ChannelError(
@@ -10393,6 +10394,35 @@ where
                                 ),
                             ));
                         }
+                    }
+                }
+            } else if let Some(outpoint) = channel_actor_state.get_funding_transaction_outpoint() {
+                // Recover persisted unowned `Retrying` / `Created` attempts whose in-memory
+                // retry timer was lost on crash even if the first-hop channel never reestablishes.
+                for attempt in self
+                    .store
+                    .get_pending_attempts_by_channel_outpoint(&outpoint)
+                {
+                    if !attempt.first_hop_channel_outpoint_eq(&outpoint) {
+                        continue;
+                    }
+                    let owned = channel_actor_state.owns_payment_attempt(&attempt) || {
+                        let session = &channel_actor_state.session;
+                        session.remove_effects.iter().any(|(tlc, _)| {
+                            tlc.session_key() == attempt.session_key()
+                                && tlc.attempt_id == Some(attempt.id)
+                        })
+                    };
+                    if !owned
+                        && (attempt.is_retrying()
+                            || attempt.status == fiber_types::AttemptStatus::Created)
+                    {
+                        let _ = self.network.send_message(FiberActorMessage::new_event(
+                            FiberActorEvent::RetrySendPayment(
+                                attempt.session_key(),
+                                Some(attempt.id),
+                            ),
+                        ));
                     }
                 }
             }

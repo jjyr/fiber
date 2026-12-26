@@ -17,7 +17,7 @@ use fnn::{
         client::CkbRpcClient,
         contracts::{TypeIDResolver, try_init_contracts_context},
     },
-    event_handler::{ExitMessage, forward_event_to_client},
+    event_handler::{ExitMessage, forward_event_to_client_with_retry},
     fiber::{KeyPair, graph::NetworkGraph},
     rpc::{
         channel::ChannelRpcServerImpl, graph::GraphRpcServerImpl, info::InfoRpcServerImpl,
@@ -324,7 +324,7 @@ pub async fn fiber(
                                 }
                                 Some(event) => {
                                     if let Some(watchtower_client) = watchtower_client.as_ref()
-                                        && let Err(err) = forward_event_to_client(
+                                        && let Err(err) = forward_event_to_client_with_retry(
                                             event.clone(),
                                             watchtower_client,
                                         )

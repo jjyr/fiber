@@ -25,6 +25,38 @@ impl ExitMessage {
     }
 }
 
+/// Forward a [`NetworkServiceEvent`] to a remote watchtower with bounded exponential-backoff
+/// retries on transient transport/timeout failures so brief RPC partitions do not drop
+/// `create_watch_channel`, `update_local_settlement`, `update_revocation`, or `create_preimage`
+/// updates and cause stale watchtower state on force-close.
+pub async fn forward_event_to_client_with_retry<T: WatchtowerRpcClient + Sync>(
+    event: NetworkServiceEvent,
+    watchtower_client: &T,
+) -> Result<(), String> {
+    const MAX_ATTEMPTS: usize = 12;
+    let mut backoff_ms = 50u64;
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match forward_event_to_client(event.clone(), watchtower_client).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                // Do not retry deterministic authorization / invalid-params rejections.
+                let permanent = err.contains("InvalidParams")
+                    || err.contains("Unauthorized")
+                    || err.contains("Forbidden")
+                    || err.contains("quota exceeded")
+                    || err.contains("invalid params");
+                if permanent || attempt >= MAX_ATTEMPTS {
+                    return Err(err);
+                }
+                ractor::concurrency::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(1_000);
+            }
+        }
+    }
+}
+
 /// Forward a [`NetworkServiceEvent`] to a remote watchtower via its RPC client.
 ///
 /// This is the shared implementation used by both native and WASM entry points.

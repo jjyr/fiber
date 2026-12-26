@@ -2285,6 +2285,14 @@ where
         if matches!(remove_reason, RemoveTlcReason::RemoveTlcFulfill(_)) {
             if tlc_info.is_received() && tlc_info.forwarding_tlc.is_none() && !was_waiting_forward {
                 if let Some(invoice) = self.store.get_invoice(&tlc_info.payment_hash) {
+                    let is_live_or_awaiting_settlement = |st: &ChannelState| {
+                        !st.is_closed()
+                            || matches!(
+                                st,
+                                ChannelState::Closed(flags)
+                                    if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                            )
+                    };
                     let has_remaining_live_mpp_shards = invoice.allow_mpp()
                         && (state.tlc_state.received_tlcs.tlcs.iter().any(|t| {
                             t.payment_hash == tlc_info.payment_hash
@@ -2297,7 +2305,9 @@ where
                             .store
                             .get_channel_states(None)
                             .into_iter()
-                            .filter(|(_, id, ch_state)| *id != state.id && !ch_state.is_closed())
+                            .filter(|(_, id, ch_state)| {
+                                *id != state.id && is_live_or_awaiting_settlement(ch_state)
+                            })
                             .filter_map(|(_, id, _)| self.store.get_channel_actor_state(&id))
                             .any(|other| {
                                 other.tlc_state.received_tlcs.tlcs.iter().any(|t| {
@@ -2318,7 +2328,9 @@ where
                                         && self
                                             .store
                                             .get_channel_actor_state(&h.channel_id)
-                                            .is_some_and(|ch| !ch.is_closed())
+                                            .is_some_and(|ch| {
+                                                is_live_or_awaiting_settlement(&ch.state)
+                                            })
                                 }));
                     if !has_remaining_live_mpp_shards {
                         self.store
@@ -2499,11 +2511,10 @@ where
                 );
             }
             ChannelState::AwaitingTxSignatures(_)
-                if state.ephemeral_config.external_funding.signed_submitted
-                    && state.funding_tx_confirmed_at.is_some()
+                if state.funding_tx_confirmed_at.is_some()
                     && state.latest_commitment_transaction().is_some() =>
             {
-                debug!("Handling force shutdown after early external funding confirmation");
+                debug!("Handling force shutdown after early funding confirmation");
             }
             _ => {
                 return Err(ProcessingChannelError::InvalidState(format!(
@@ -4559,23 +4570,29 @@ where
         match event {
             ChannelEvent::FundingTransactionConfirmed(block_hash, tx_index, timestamp) => {
                 debug!("Funding transaction confirmed");
-                if matches!(
-                    state.state,
-                    ChannelState::AwaitingTxSignatures(flags)
-                        if !flags.contains(AwaitingTxSignaturesFlags::TX_SIGNATURES_SENT)
-                ) && state.ephemeral_config.external_funding.signed_submitted
-                    && state.latest_commitment_transaction().is_some()
-                {
-                    // Keep exchanging TxSignatures before sending ChannelReady. The
+                let defer_external_funding_confirm =
+                    state.ephemeral_config.external_funding.signed_submitted
+                        && state.latest_commitment_transaction().is_some()
+                        && match state.state {
+                            ChannelState::SigningCommitment(_) => true,
+                            ChannelState::AwaitingTxSignatures(flags) => {
+                                !flags.contains(AwaitingTxSignaturesFlags::TX_SIGNATURES_SENT)
+                            }
+                            _ => false,
+                        };
+                if defer_external_funding_confirm {
+                    // Keep exchanging signatures before sending ChannelReady. The
                     // signed funding tx may already be on chain, but the peer may
-                    // still be waiting for our TxSignatures message.
+                    // still be waiting for our TxSignatures / CommitmentSigned message.
                     state.funding_tx_confirmed_at = Some((block_hash, tx_index, timestamp));
                     return Ok(());
                 }
                 let flags = match state.state {
                     ChannelState::AwaitingChannelReady(flags) => flags,
                     ChannelState::AwaitingTxSignatures(f)
-                        if f.contains(AwaitingTxSignaturesFlags::TX_SIGNATURES_SENT) =>
+                        if f.contains(AwaitingTxSignaturesFlags::TX_SIGNATURES_SENT)
+                            || (f.contains(AwaitingTxSignaturesFlags::OUR_TX_SIGNATURES_SENT)
+                                && state.latest_commitment_transaction().is_some()) =>
                     {
                         AwaitingChannelReadyFlags::empty()
                     }
@@ -6988,10 +7005,16 @@ impl ChannelActorState {
     }
 
     pub fn is_risk_of_penalty(&self) -> bool {
+        if matches!(self.state, ChannelState::Closed(_) | ChannelState::Stale) {
+            return false;
+        }
         matches!(
             self.state,
-            ChannelState::ChannelReady | ChannelState::ShuttingDown(_)
-        )
+            ChannelState::ChannelReady
+                | ChannelState::ShuttingDown(_)
+                | ChannelState::AwaitingChannelReady(_)
+                | ChannelState::AwaitingTxSignatures(_)
+        ) || self.latest_commitment_transaction().is_some()
     }
 
     pub fn set_waiting_peer_response(&mut self) {
@@ -8168,8 +8191,11 @@ impl ChannelActorState {
         let occupied_capacity =
             occupied_capacity(close_script, &self.funding_udt_type_script)?.as_u64();
         let available_max_fee = if self.funding_udt_type_script.is_none() {
+            let worst_case_local = self
+                .to_local_amount
+                .saturating_sub(self.get_offered_tlc_balance()?);
             Self::checked_ckb_amount_with_reserved(
-                self.to_local_amount,
+                worst_case_local,
                 self.local_reserved_ckb_amount,
                 "Local shutdown",
             )?
@@ -9176,8 +9202,13 @@ impl ChannelActorState {
                 Err(_) => return false,
             };
         let remote_available_max_fee = if self.funding_udt_type_script.is_none() {
+            let received_tlc_balance = match self.get_received_tlc_balance() {
+                Ok(balance) => balance,
+                Err(_) => return false,
+            };
+            let worst_case_remote = self.to_remote_amount.saturating_sub(received_tlc_balance);
             match Self::checked_ckb_amount_with_reserved(
-                self.to_remote_amount,
+                worst_case_remote,
                 self.remote_reserved_ckb_amount,
                 "Remote shutdown",
             ) {
@@ -10720,6 +10751,22 @@ impl ChannelActorState {
                 "Building shutdown transaction with values: local {}, remote {}",
                 local_value, remote_value
             );
+            let local_occupied =
+                occupied_capacity(&local_shutdown_script, &self.funding_udt_type_script)?.as_u64();
+            if local_value < local_occupied {
+                return Err(ProcessingChannelError::InvalidParameter(format!(
+                    "Local shutdown output capacity {} is less than occupied capacity {}",
+                    local_value, local_occupied
+                )));
+            }
+            let remote_occupied =
+                occupied_capacity(&remote_shutdown_script, &self.funding_udt_type_script)?.as_u64();
+            if remote_value < remote_occupied {
+                return Err(ProcessingChannelError::InvalidParameter(format!(
+                    "Remote shutdown output capacity {} is less than occupied capacity {}",
+                    remote_value, remote_occupied
+                )));
+            }
             let to_local_output = CellOutput::new_builder()
                 .capacity(local_value)
                 .lock(local_shutdown_script)
