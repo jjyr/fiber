@@ -66,7 +66,8 @@ pub fn run_coverage_fixture(name: &str, seed: u64) -> Result<Option<RunOutput>> 
     coverage.register_default_never_gates();
     let cluster_dump_cell = std::cell::RefCell::new(String::new());
 
-    let result = crate::oracle::with_error_oracle(|oracle| {
+    let result = crate::sqlite_vfs::with_ephemeral_mem_vfs(|| {
+        crate::oracle::with_error_oracle(|oracle| {
         let state = fnn::simulation::run(seed ^ 0x0066_6962_6572, super::virtual_time, || {
             let _clock = ResetClock;
             let dir = tempfile::tempdir()?;
@@ -112,6 +113,7 @@ pub fn run_coverage_fixture(name: &str, seed: u64) -> Result<Option<RunOutput>> 
         })?;
         oracle.check(0, &coverage)?;
         Ok::<_, anyhow::Error>(state)
+        })
     });
     let state_digest = result.with_context(|| {
         let dump = cluster_dump_cell.borrow();

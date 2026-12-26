@@ -4,7 +4,7 @@
 mod image_tests;
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::fs::Metadata;
@@ -385,6 +385,25 @@ thread_local! {
     // SQLite calls the VFS synchronously. Other threads or connections must not
     // inherit the scope of the selected transaction.
     static ACTIVE_BATCH: Cell<*const Mutex<DiskState>> = const { Cell::new(ptr::null()) };
+    /// When `Some`, unregistered simulation tempdirs opened via `Store::open_db` automatically
+    /// bind to ephemeral in-memory `SimulatedDisk`s kept alive until the enclosing scope exits,
+    /// avoiding real OS ext4 `fsync()` latency in standalone probes while keeping 100% real SQLite WAL.
+    static EPHEMERAL_MEM_DISKS: RefCell<Option<Vec<SimulatedDisk>>> = const { RefCell::new(None) };
+}
+
+/// Enable ephemeral in-memory SQLite VFS auto-binding for any unregistered database directory
+/// opened on the current thread during `f`, releasing all ephemeral disks when `f` returns.
+pub fn with_ephemeral_mem_vfs<R>(f: impl FnOnce() -> R) -> R {
+    register_vfs_resolver(Arc::new(vfs_for));
+    struct Guard(Option<Vec<SimulatedDisk>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            EPHEMERAL_MEM_DISKS.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = EPHEMERAL_MEM_DISKS.with(|slot| slot.borrow_mut().replace(Vec::new()));
+    let _guard = Guard(prev);
+    f()
 }
 
 #[derive(Clone)]
@@ -1122,18 +1141,35 @@ fn canonicalize_file_path(file_path: &Path) -> Option<PathBuf> {
 }
 
 fn vfs_for(path: &Path) -> Result<Option<VfsBinding>, String> {
-    let disks = lock(&DISKS);
-    if disks.is_empty() {
-        return Ok(None);
-    }
-    let disk = disks.get(path).and_then(Weak::upgrade).or_else(|| {
-        let canonical = path.canonicalize().ok()?;
-        disks.get(&canonical).and_then(Weak::upgrade)
-    });
-    let Some(disk) = disk else {
-        return Ok(None);
+    let existing = {
+        let disks = lock(&DISKS);
+        if disks.is_empty() {
+            None
+        } else {
+            disks.get(path).and_then(Weak::upgrade).or_else(|| {
+                let canonical = path.canonicalize().ok()?;
+                disks.get(&canonical).and_then(Weak::upgrade)
+            })
+        }
     };
-    drop(disks);
+    let disk = match existing {
+        Some(disk) => disk,
+        None => {
+            let ephemeral_enabled =
+                EPHEMERAL_MEM_DISKS.with(|slot| slot.borrow().is_some());
+            if !ephemeral_enabled {
+                return Ok(None);
+            }
+            let created = SimulatedDisk::new_in_memory(path)?;
+            let state = Arc::clone(&created.0.state);
+            EPHEMERAL_MEM_DISKS.with(|slot| {
+                if let Some(list) = slot.borrow_mut().as_mut() {
+                    list.push(created);
+                }
+            });
+            state
+        }
+    };
     let in_memory = lock(&disk).in_memory;
     if in_memory {
         MEM_VFS

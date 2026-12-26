@@ -48,7 +48,9 @@ pub(crate) struct Harness {
     pub(crate) recorded_hold_deadlines: RefCell<BTreeMap<(usize, Hash256, Hash256, u64), u64>>,
     pub(crate) hold_deadline_audit_watermarks: RefCell<HoldDeadlineWatermarks>,
     last_store_audit_batches: RefCell<Vec<u64>>,
+    store_audit_counts: RefCell<Vec<u32>>,
     last_wt_audit_batches: RefCell<Vec<u64>>,
+    wt_audit_counts: RefCell<Vec<u32>>,
     pub(crate) links: BTreeMap<(usize, usize), LinkControl>,
     pub(crate) chain: SimulatedChain,
     pub(crate) chain_access: Vec<SimulatedChainAccess>,
@@ -345,7 +347,9 @@ impl Harness {
             recorded_hold_deadlines: RefCell::default(),
             hold_deadline_audit_watermarks: RefCell::default(),
             last_store_audit_batches: RefCell::new(vec![0; count]),
+            store_audit_counts: RefCell::new(vec![0; count]),
             last_wt_audit_batches: RefCell::new(vec![0; count]),
+            wt_audit_counts: RefCell::new(vec![0; count]),
             links,
             chain,
             chain_access,
@@ -516,11 +520,11 @@ impl Harness {
         Ok(())
     }
 
-    /// Continuous mid-run cross-prefix SQLite verification (sampled every 64 committed write
-    /// batches per node across root stores, hosted tenant namespaces, and external watchtowers).
+    /// Continuous mid-run cross-prefix SQLite verification across root stores, hosted tenant
+    /// namespaces, and external watchtowers. Uses an adaptive batch stride (`64 -> 128 -> 256 ->
+    /// 512 -> 1024` for nodes, `16 -> 32 -> 64` for watchtowers) so small runs audit frequently
+    /// while 1,900+ payment waves avoid O(N^2) full-DB scans (full end-of-run audit still runs).
     fn audit_midrun_storage_and_recovery(&self) -> Result<()> {
-        const MIDRUN_STORE_AUDIT_BATCH_STRIDE: u64 = 64;
-        const MIDRUN_WT_AUDIT_BATCH_STRIDE: u64 = 16;
         let _fault_guard = crate::sqlite_vfs::DriverFaultGuard::new();
 
         for (node, name) in NAMES.iter().enumerate().take(self.peers.len()) {
@@ -529,10 +533,13 @@ impl Harness {
             }
             let batches = self.disks[node].batch_commits();
             let last = self.last_store_audit_batches.borrow()[node];
-            if batches.saturating_sub(last) < MIDRUN_STORE_AUDIT_BATCH_STRIDE {
+            let count = self.store_audit_counts.borrow()[node];
+            let stride = (64u64 << (count / 6).min(4)).min(1024);
+            if batches.saturating_sub(last) < stride {
                 continue;
             }
             self.last_store_audit_batches.borrow_mut()[node] = batches;
+            self.store_audit_counts.borrow_mut()[node] = count.saturating_add(1);
             let store = self.store(node)?;
             simulation::verify_all_store_invariants(&store).map_err(|err| {
                 anyhow!(
@@ -563,10 +570,13 @@ impl Harness {
                 }
                 let batches = disk.batch_commits();
                 let last = self.last_wt_audit_batches.borrow()[idx];
-                if batches.saturating_sub(last) < MIDRUN_WT_AUDIT_BATCH_STRIDE {
+                let count = self.wt_audit_counts.borrow()[idx];
+                let stride = (16u64 << (count / 6).min(2)).min(64);
+                if batches.saturating_sub(last) < stride {
                     continue;
                 }
                 self.last_wt_audit_batches.borrow_mut()[idx] = batches;
+                self.wt_audit_counts.borrow_mut()[idx] = count.saturating_add(1);
                 if let Some(tstore) = tower.store.borrow().clone() {
                     simulation::verify_all_store_invariants(&tstore).map_err(|err| {
                         anyhow!(

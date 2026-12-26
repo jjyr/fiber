@@ -377,8 +377,9 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
     let state_digest_cell = std::cell::RefCell::new(String::new());
     let cluster_dump_cell = std::cell::RefCell::new(String::new());
     let disk_fault_hit_cell = std::cell::Cell::new(0u8);
-    let result: Result<()> = crate::oracle::with_error_oracle(|error_oracle| {
-        let run_result = simulation::run(seed ^ 0x0066_6962_6572, virtual_time, || {
+    let run_body = || {
+        crate::oracle::with_error_oracle(|error_oracle| {
+            let run_result = simulation::run(seed ^ 0x0066_6962_6572, virtual_time, || {
             fiber_lsp_sdk::with_simulation_rng(simulation::fill_random, || {
                 fiber_lsp_sdk::with_simulation_musig2_audit(
                     simulation::record_musig2_partial_sign,
@@ -961,7 +962,13 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
         run_result?;
         error_oracle.check(disk_fault_hit_cell.get(), &coverage)?;
         Ok(())
-    });
+        })
+    };
+    let result: Result<()> = if matches!(scenario, Scenario::SubsystemSuite) {
+        run_body()
+    } else {
+        crate::sqlite_vfs::with_ephemeral_mem_vfs(run_body)
+    };
     result.with_context(|| {
         let dump = cluster_dump_cell.borrow();
         let tail = trace.tail_text(256);

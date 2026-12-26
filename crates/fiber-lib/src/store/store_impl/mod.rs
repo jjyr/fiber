@@ -1381,83 +1381,22 @@ impl Store {
         hex::encode(ckb_hash::blake2b_256(&buf))
     }
 
-    /// Return a canonical logical-state digest across decoded channels, payment sessions,
-    /// attempts, invoices, hold TLCs, watchtower rows, and (for root stores) hosted tenant
-    /// namespaces for crash-recovery equivalence checks.
+    /// Return a fast same-process byte-exact blake2b digest over all `(key, value)` pairs in the
+    /// store (covering all 28 prefixes and hosted-tenant namespaces without serde decoding overhead)
+    /// for crash-recovery equivalence checks.
     #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
     pub(crate) fn simulation_store_logical_digest(&self) -> String {
-        let mut out = String::new();
-        self.append_logical_digest_scope(&mut out, "root");
-        if self.namespace().is_none() {
-            let mut namespaces = self.hosted_tenant_namespaces();
-            namespaces.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
-            for ns in namespaces {
-                let tstore = self.namespaced(ns.clone());
-                tstore.append_logical_digest_scope(&mut out, &format!("tenant:{ns:?}"));
-            }
+        let mut hasher = ckb_hash::new_blake2b();
+        hasher.update(b"fiber-dst-recovery-kv-v1");
+        for (key, value) in self.prefix_iterator(Vec::new()) {
+            hasher.update(&(key.len() as u64).to_le_bytes());
+            hasher.update(&key);
+            hasher.update(&(value.len() as u64).to_le_bytes());
+            hasher.update(&value);
         }
-        hex::encode(ckb_hash::blake2b_256(out.as_bytes()))
-    }
-
-    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
-    fn append_logical_digest_scope(&self, out: &mut String, scope: &str) {
-        out.push_str(&format!("scope:{scope}\n"));
-        let mut channels = self.get_all_channel_states();
-        channels.sort_by_key(|c| c.id);
-        for ch in channels {
-            out.push_str(&format!(
-                "ch:{:?}:{:?}:{}:{}:{:?}:{}/{}\n",
-                ch.id,
-                ch.state,
-                ch.get_local_balance(),
-                ch.get_remote_balance(),
-                ch.get_current_commitment_numbers(),
-                ch.tlc_state.offered_tlcs.next_tlc_id,
-                ch.tlc_state.received_tlcs.next_tlc_id,
-            ));
-        }
-        let mut sessions = self.get_all_payment_sessions();
-        sessions.sort_by_key(|s| s.session_key());
-        for s in sessions {
-            let mut attempts = self.get_attempts(s.session_key());
-            attempts.sort_by_key(|a| a.id);
-            out.push_str(&format!(
-                "pay:{:?}:{:?}:{}:{}\n",
-                s.session_key(),
-                s.status,
-                s.payment_preimage().is_some(),
-                attempts.len(),
-            ));
-        }
-        for (hash, status) in self.simulation_all_invoice_statuses() {
-            out.push_str(&format!("inv:{hash:?}:{status:?}\n"));
-        }
-        let mut holds: Vec<_> = self.get_node_hold_tlcs().into_iter().collect();
-        holds.sort_by_key(|(h, _)| *h);
-        for (h, mut list) in holds {
-            list.sort_by_key(|t| (t.channel_id, t.tlc_id));
-            for t in list {
-                out.push_str(&format!(
-                    "hold:{h:?}:{:?}:{}:{}\n",
-                    t.channel_id, t.tlc_id, t.hold_expire_at
-                ));
-            }
-        }
-        #[cfg(feature = "watchtower")]
-        {
-            let mut watched = self.get_watch_channels_with_nodes();
-            watched.sort_by_key(|(owner, data)| (format!("{owner:?}"), data.channel_id));
-            for (owner, w) in watched {
-                out.push_str(&format!(
-                    "wt:{owner:?}:{:?}:{:?}:{}/{}/{}\n",
-                    w.channel_id,
-                    w.revocation_data.as_ref().map(|r| r.commitment_number),
-                    w.pending_remote_settlement_data.local_amount,
-                    w.pending_remote_settlement_data.remote_amount,
-                    w.pending_remote_settlement_data.tlcs.len(),
-                ));
-            }
-        }
+        let mut out = [0u8; 32];
+        hasher.finalize(&mut out);
+        hex::encode(out)
     }
 }
 

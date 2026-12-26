@@ -368,6 +368,22 @@ impl MockContext {
     /// `secp256k1_blake160_sighash_all` lock script and `secp256k1_data` dep group
     /// bound to `ckb_sdk::constants::SIGHASH_TYPE_HASH`.
     #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+    pub fn clone_from_simulation_template() -> Self {
+        let template = SIMULATION_MOCK_CONTEXT.read().unwrap();
+        let mut context = Context::new_with_deterministic_rng();
+        context.cells = template.context.cells.clone();
+        context.transaction_infos = template.context.transaction_infos.clone();
+        context.headers = template.context.headers.clone();
+        context.block_extensions = template.context.block_extensions.clone();
+        context.cells_by_data_hash = template.context.cells_by_data_hash.clone();
+        context.cells_by_type_hash = template.context.cells_by_type_hash.clone();
+        MockContext {
+            context,
+            contracts_context: template.contracts_context.clone(),
+        }
+    }
+
+    #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
     pub fn new_for_simulation() -> Self {
         use ckb_sdk::constants::{SIGHASH_TYPE_HASH, TYPE_ID_CODE_HASH};
         use ckb_types::core::ScriptHashType;
@@ -758,7 +774,9 @@ impl MockChainState {
             driver: None,
             #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
             sim_context: crate::simulation::is_running().then(|| {
-                SimulationMockContext(Arc::new(RwLock::new(MockContext::new_for_simulation())))
+                SimulationMockContext(Arc::new(RwLock::new(
+                    MockContext::clone_from_simulation_template(),
+                )))
             }),
             #[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
             tx_pool_conflicts: std::collections::HashSet::new(),

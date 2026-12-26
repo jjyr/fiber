@@ -3706,7 +3706,7 @@ pub(crate) struct GossipActorState<S> {
     delayed_outbound_messages: DelayedGossipMessageQueue,
     next_delayed_flush_at_ms: Option<u64>,
     query_reply_ports: HashMap<(Pubkey, u64), PendingQueryBroadcastMessages>,
-    peer_states: HashMap<Pubkey, PeerState>,
+    peer_states: std::collections::BTreeMap<Pubkey, PeerState>,
     latest_remote_broadcast_timestamp: Arc<AtomicU64>,
 }
 
