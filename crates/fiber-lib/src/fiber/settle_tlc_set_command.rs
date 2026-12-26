@@ -509,7 +509,46 @@ where
             return false;
         }
 
-        if is_invoice_fulfilled(&invoice, fulfilled_received_tlcs.iter()) {
+        let all_mpp_shards_settled_after_received = invoice.allow_mpp()
+            && self.store.get_invoice_status(&self.payment_hash)
+                == Some(CkbInvoiceStatus::Received)
+            && !fulfilled_received_tlcs.is_empty()
+            && !self
+                .store
+                .get_channel_states(None)
+                .into_iter()
+                .filter(|(_, _, ch_state)| {
+                    !ch_state.is_closed()
+                        || matches!(
+                            ch_state,
+                            ChannelState::Closed(flags)
+                                if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                        )
+                })
+                .filter_map(|(_, id, _)| self.store.get_channel_actor_state(&id))
+                .any(|ch| {
+                    let awaiting_onchain = matches!(
+                        ch.state,
+                        ChannelState::Closed(flags)
+                            if flags.contains(CloseFlags::WAITING_ONCHAIN_SETTLEMENT)
+                    );
+                    ch.tlc_state.received_tlcs.tlcs.iter().any(|t| {
+                        t.payment_hash == self.payment_hash
+                            && t.forwarding_tlc.is_none()
+                            && !matches!(t.removed_reason, Some(RemoveTlcReason::RemoveTlcFail(_)))
+                            && !(awaiting_onchain
+                                && matches!(
+                                    t.removed_reason,
+                                    Some(RemoveTlcReason::RemoveTlcFulfill(_))
+                                )
+                                && (onchain_fulfilled_preimage(&ch.get_id(), self.store, t)
+                                    .is_some()
+                                    || t.applied_flags.contains(AppliedFlags::REMOVE)))
+                    })
+                });
+        if is_invoice_fulfilled(&invoice, fulfilled_received_tlcs.iter())
+            || all_mpp_shards_settled_after_received
+        {
             self.store
                 .update_invoice_status(&self.payment_hash, CkbInvoiceStatus::Paid)
                 .expect("update invoice status failed");
