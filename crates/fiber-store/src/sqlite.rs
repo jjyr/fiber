@@ -185,6 +185,10 @@ impl StorageBackend for Store {
             .expect("prepare should be ok");
         stmt.execute(rusqlite::params![key_bytes, value.as_ref()])
             .expect("put should be ok");
+        #[cfg(feature = "simulation")]
+        if let Some(faults) = self.batch_faults.as_ref() {
+            faults.on_key_mutated(key_bytes);
+        }
     }
 
     fn delete<K: AsRef<[u8]>>(&self, key: K) {
@@ -198,6 +202,10 @@ impl StorageBackend for Store {
             .prepare_cached("DELETE FROM kv_store WHERE key = ?1")
             .expect("prepare should be ok");
         stmt.execute([key_bytes]).expect("delete should be ok");
+        #[cfg(feature = "simulation")]
+        if let Some(faults) = self.batch_faults.as_ref() {
+            faults.on_key_mutated(key_bytes);
+        }
     }
 
     fn batch(&self) -> Self::Batch {
@@ -415,6 +423,16 @@ impl BatchWriter for Batch {
             }
         }
         tx.commit().expect("commit transaction");
+        #[cfg(feature = "simulation")]
+        if let Some(faults) = self.batch_faults.as_ref() {
+            for op in &self.operations {
+                match op {
+                    BatchOp::Put { key, .. } | BatchOp::Delete { key } => {
+                        faults.on_key_mutated(key);
+                    }
+                }
+            }
+        }
     }
 }
 

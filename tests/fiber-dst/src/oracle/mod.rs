@@ -3127,7 +3127,7 @@ impl HoldDeadlinePreservationOracle {
             let Some(live) = slot.node.as_ref() else {
                 continue;
             };
-            let current_mark = (slot.generation, harness.disks[node].write_ops());
+            let current_mark = (slot.generation, harness.disks[node].hold_table_version());
             if watermarks.get(&node) == Some(&current_mark) {
                 continue;
             }

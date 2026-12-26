@@ -104,6 +104,133 @@ pub static MOCK_CONTEXT: Lazy<RwLock<MockContext>> = Lazy::new(|| RwLock::new(Mo
 pub static SIMULATION_MOCK_CONTEXT: Lazy<RwLock<MockContext>> =
     Lazy::new(|| RwLock::new(MockContext::new_for_simulation()));
 
+/// Content-addressed RISC-V `verify_tx` cache for simulation mode.
+///
+/// Keys every verified `Ok(cycles)` result by a blake2b-256 hash over:
+/// - `max_cycles`,
+/// - exact full transaction molecule bytes (including all witnesses, inputs, outputs, deps),
+/// - every resolved input `(CellOutput, data, TransactionInfo, block Header)`,
+/// - every resolved `cell_dep` (recursively expanding `DepGroup` member cells + headers),
+/// - every resolved `header_dep`.
+///
+/// Any unresolvable cell/dep/header or any 1-bit change anywhere in the tx, witness, cell data,
+/// dep group, or header produces a guaranteed cache miss and runs the full real `ckb-script` VM.
+/// Errors are never cached.
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+fn verify_tx_cached(
+    context: &mut Context,
+    tx: &TransactionView,
+    max_cycles: u64,
+) -> anyhow::Result<u64> {
+    use std::sync::Mutex;
+
+    const MAX_CACHE_ENTRIES: usize = 16_384;
+    static VERIFY_TX_CACHE: Lazy<Mutex<HashMap<[u8; 32], u64>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+
+    let key = compute_verify_tx_cache_key(context, tx, max_cycles);
+    if let Some(k) = key {
+        if let Ok(cache) = VERIFY_TX_CACHE.lock() {
+            if let Some(&cycles) = cache.get(&k) {
+                return Ok(cycles);
+            }
+        }
+    }
+    let cycles = context
+        .verify_tx(tx, max_cycles)
+        .map_err(|err| anyhow!("Failed to verify transaction: {err:?}"))?;
+    if let Some(k) = key {
+        if let Ok(mut cache) = VERIFY_TX_CACHE.lock() {
+            if cache.len() >= MAX_CACHE_ENTRIES {
+                cache.clear();
+            }
+            cache.insert(k, cycles);
+        }
+    }
+    Ok(cycles)
+}
+
+#[cfg(all(feature = "simulation", not(target_arch = "wasm32")))]
+fn compute_verify_tx_cache_key(
+    context: &Context,
+    tx: &TransactionView,
+    max_cycles: u64,
+) -> Option<[u8; 32]> {
+    if context.capture_debug() {
+        return None;
+    }
+    let mut hasher = ckb_hash::new_blake2b();
+    let hash_bytes = |h: &mut ckb_hash::Blake2b, bytes: &[u8]| {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    let hash_outpoint_cell = |h: &mut ckb_hash::Blake2b, op: &OutPoint| -> Option<()> {
+        let (output, data) = context.cells.get(op)?;
+        hash_bytes(h, output.as_slice());
+        hash_bytes(h, data.as_ref());
+        if let Some(info) = context.transaction_infos.get(op) {
+            h.update(&[1u8]);
+            h.update(&info.block_number.to_le_bytes());
+            h.update(&info.block_epoch.full_value().to_le_bytes());
+            h.update(info.block_hash.as_slice());
+            h.update(&(info.index as u64).to_le_bytes());
+            if let Some(hdr) = context.headers.get(&info.block_hash) {
+                h.update(&[1u8]);
+                hash_bytes(h, hdr.data().as_slice());
+            } else {
+                h.update(&[0u8]);
+            }
+            if let Some(ext) = context.block_extensions.get(&info.block_hash) {
+                h.update(&[1u8]);
+                hash_bytes(h, ext.as_ref());
+            } else {
+                h.update(&[0u8]);
+            }
+        } else {
+            h.update(&[0u8]);
+        }
+        Some(())
+    };
+
+    hasher.update(b"fiber-dst-verify-tx-v1");
+    hasher.update(&max_cycles.to_le_bytes());
+    hash_bytes(&mut hasher, tx.data().as_slice());
+
+    for input_op in tx.input_pts_iter() {
+        hash_outpoint_cell(&mut hasher, &input_op)?;
+    }
+
+    for cell_dep in tx.cell_deps() {
+        let dep_type_byte: u8 = cell_dep.dep_type().into();
+        hasher.update(&[dep_type_byte]);
+        let op = cell_dep.out_point();
+        hash_outpoint_cell(&mut hasher, &op)?;
+        if DepType::try_from(cell_dep.dep_type()) == Ok(DepType::DepGroup) {
+            let (_, data) = context.cells.get(&op)?;
+            let members = packed::OutPointVec::from_slice(data.as_ref()).ok()?;
+            hasher.update(&(members.len() as u64).to_le_bytes());
+            for member_op in members {
+                hash_outpoint_cell(&mut hasher, &member_op)?;
+            }
+        }
+    }
+
+    for header_hash in tx.header_deps() {
+        let header = context.headers.get(&header_hash)?;
+        hash_bytes(&mut hasher, header.data().as_slice());
+        if let Some(ext) = context.block_extensions.get(&header_hash) {
+            hasher.update(&[1u8]);
+            hash_bytes(&mut hasher, ext.as_ref());
+        } else {
+            hasher.update(&[0u8]);
+        }
+    }
+
+    let mut out = [0u8; 32];
+    hasher.finalize(&mut out);
+    Some(out)
+}
+
 pub struct MockContext {
     pub context: Context,
     pub contracts_context: ContractsContext,
@@ -305,18 +432,23 @@ impl MockContext {
 
         // Deploy real RISC-V secp256k1_blake160_sighash_all + secp256k1_data + DepGroup
         // with the canonical CKB genesis TYPE_ID script whose script hash is SIGHASH_TYPE_HASH.
-        let secp_code_bytes = Bytes::copy_from_slice(
-            ckb_system_scripts::BUNDLED_CELL
-                .get("specs/cells/secp256k1_blake160_sighash_all")
-                .expect("bundled secp256k1_blake160_sighash_all")
-                .as_ref(),
-        );
-        let secp_data_bytes = Bytes::copy_from_slice(
-            ckb_system_scripts::BUNDLED_CELL
-                .get("specs/cells/secp256k1_data")
-                .expect("bundled secp256k1_data")
-                .as_ref(),
-        );
+        // Decompress bundled scripts once per process so multi-run suites do not repeat zstd work.
+        static BUNDLED_SECP256K1: Lazy<(Bytes, Bytes)> = Lazy::new(|| {
+            let code = Bytes::copy_from_slice(
+                ckb_system_scripts::BUNDLED_CELL
+                    .get("specs/cells/secp256k1_blake160_sighash_all")
+                    .expect("bundled secp256k1_blake160_sighash_all")
+                    .as_ref(),
+            );
+            let data = Bytes::copy_from_slice(
+                ckb_system_scripts::BUNDLED_CELL
+                    .get("specs/cells/secp256k1_data")
+                    .expect("bundled secp256k1_data")
+                    .as_ref(),
+            );
+            (code, data)
+        });
+        let (secp_code_bytes, secp_data_bytes) = BUNDLED_SECP256K1.clone();
         let secp_type_args =
             hex::decode("8536c9d5d908bd89fc70099e4284870708b6632356aad98734fcf43f6f71c304")
                 .expect("valid secp256k1 type_id args");
@@ -812,9 +944,7 @@ impl MockChainState {
                     "simulated transaction {} must have at least one input (no empty-input verification bypass)",
                     hash
                 );
-                context
-                    .verify_tx(&tx, MAX_CYCLES)
-                    .map_err(|err| anyhow!("Failed to verify transaction: {err:?}"))?;
+                verify_tx_cached(context, &tx, MAX_CYCLES)?;
             } else if !inputs.is_empty() {
                 context
                     .verify_tx(&tx, MAX_CYCLES)

@@ -191,6 +191,15 @@ struct DiskState {
     torn_wal_write: Option<TornWalWrite>,
     active_rw_handles: u32,
     enforce_exclusive_writer: bool,
+    /// Monotonic epoch bumped on power-loss / disk rollback to invalidate all fine-grained read
+    /// caches in one step.
+    global_dirty_epoch: u64,
+    /// Per-channel-ID dirty generation for root-namespace channel state writes (prefixes `0`/`1`).
+    channel_dirty_gen: HashMap<[u8; 32], u64>,
+    /// Dirty generation for channel index/state list mutations (prefixes `0`/`1`/`64`/`66`).
+    channel_list_dirty_gen: u64,
+    /// Dirty generation for `HOLD_TLC_PREFIX` (`49`) mutations across root and hosted tenants.
+    hold_dirty_gen: u64,
 }
 
 #[derive(Default)]
@@ -439,6 +448,51 @@ impl BatchCommitHook for BatchFaults {
         let state = lock(&self.0);
         state.batch.is_none() && matches!(state.armed, Some(DiskFault::ReadIo))
     }
+
+    fn on_key_mutated(&self, key: &[u8]) {
+        const NS_MAGIC: &[u8] = b"\xfffnn/node-namespace/v1/";
+        let (is_root, logical) = if let Some(rest) = key.strip_prefix(NS_MAGIC) {
+            if rest.len() >= 4 {
+                let ns_len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+                match 4usize.checked_add(ns_len).and_then(|off| rest.get(off..)) {
+                    Some(inner) => (false, inner),
+                    None => return,
+                }
+            } else {
+                return;
+            }
+        } else {
+            (true, key)
+        };
+        let Some(&prefix) = logical.first() else {
+            return;
+        };
+        use fnn::fiber_types::schema::{
+            CHANNEL_ACTOR_STATE_PREFIX, CHANNEL_IMMUTABLE_STATE_PREFIX,
+            CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX, HOLD_TLC_PREFIX, PUBKEY_CHANNEL_ID_PREFIX,
+        };
+        match prefix {
+            CHANNEL_ACTOR_STATE_PREFIX | CHANNEL_IMMUTABLE_STATE_PREFIX => {
+                let mut state = lock(&self.0);
+                state.channel_list_dirty_gen = state.channel_list_dirty_gen.saturating_add(1);
+                if is_root && logical.len() == 33 {
+                    let mut cid = [0u8; 32];
+                    cid.copy_from_slice(&logical[1..33]);
+                    let entry = state.channel_dirty_gen.entry(cid).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+            }
+            CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX | PUBKEY_CHANNEL_ID_PREFIX => {
+                let mut state = lock(&self.0);
+                state.channel_list_dirty_gen = state.channel_list_dirty_gen.saturating_add(1);
+            }
+            HOLD_TLC_PREFIX => {
+                let mut state = lock(&self.0);
+                state.hold_dirty_gen = state.hold_dirty_gen.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Fault control associated with one simulated node's database directory.
@@ -620,6 +674,31 @@ impl SimulatedDisk {
         lock(&self.0.state).write_ops
     }
 
+    /// Fine-grained dirty version `(global_epoch, channel_gen)` for a single root-namespace
+    /// channel ID (`prefixes 0/1`), unaffected by unrelated gossip/payment/other-channel writes.
+    pub fn channel_version(&self, channel_id: &fnn::fiber::Hash256) -> (u64, u64) {
+        let state = lock(&self.0.state);
+        let gen = state
+            .channel_dirty_gen
+            .get(channel_id.as_ref())
+            .copied()
+            .unwrap_or(0);
+        (state.global_dirty_epoch, gen)
+    }
+
+    /// Fine-grained dirty version `(global_epoch, list_gen)` for channel state/index mutations.
+    pub fn channel_list_version(&self) -> (u64, u64) {
+        let state = lock(&self.0.state);
+        (state.global_dirty_epoch, state.channel_list_dirty_gen)
+    }
+
+    /// Fine-grained dirty version `(global_epoch, hold_gen)` for `HOLD_TLC_PREFIX (49)` writes
+    /// across both root and hosted-tenant namespaces.
+    pub fn hold_table_version(&self) -> (u64, u64) {
+        let state = lock(&self.0.state);
+        (state.global_dirty_epoch, state.hold_dirty_gen)
+    }
+
     /// Total VFS read calls executed on this simulated node's SQLite files.
     pub fn read_ops(&self) -> u64 {
         lock(&self.0.state).read_ops
@@ -735,6 +814,8 @@ impl SimulatedDisk {
     pub fn complete_power_loss(&self) -> Result<(bool, u64), String> {
         let mut state = lock(&self.0.state);
         state.power_loss_count = state.power_loss_count.saturating_add(1);
+        state.global_dirty_epoch = state.global_dirty_epoch.saturating_add(1);
+        state.channel_dirty_gen.clear();
         let wal_path = state
             .wal_path
             .clone()

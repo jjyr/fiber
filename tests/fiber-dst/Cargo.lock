@@ -1929,6 +1929,7 @@ dependencies = [
  "async-trait",
  "biscuit-auth",
  "ckb-chain-spec",
+ "ckb-hash",
  "ckb-jsonrpc-types",
  "ckb-resource",
  "ckb-sdk",

@@ -202,6 +202,10 @@ pub fn with_fault_profile_override<R>(profile: Option<FaultProfile>, f: impl FnO
     f()
 }
 
+pub(crate) fn current_fault_profile_override() -> Option<FaultProfile> {
+    FAULT_PROFILE_OVERRIDE.with(|slot| slot.get())
+}
+
 impl FaultProfile {
     pub fn as_str(self) -> &'static str {
         match self {

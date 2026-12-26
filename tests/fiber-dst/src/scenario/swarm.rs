@@ -2467,6 +2467,7 @@ impl Driver {
         let mut faults_during_payment = false;
         let mut max_concurrent_faults = 0usize;
         let mut completed = vec![false; payments.len()];
+        let mut active_indices: Vec<usize> = (0..payments.len()).collect();
         let mut cached_active = vec![false; payments.len()];
         let mut cached_relays: Vec<Vec<usize>> = vec![Vec::new(); payments.len()];
         let mut prev_pending = payments.len();
@@ -2482,8 +2483,12 @@ impl Driver {
                 window.advance(tick, &mut self.runtime, &self.coverage)?;
             }
             let payments_len = payments.len();
-            for (idx, payment) in payments.iter_mut().enumerate() {
+            for &idx in &active_indices {
                 if completed[idx] {
+                    continue;
+                }
+                let payment = &mut payments[idx];
+                if matches!(payment.admission, Admission::Scheduled) && tick < payment.order.tick {
                     continue;
                 }
                 let order = &payment.order;
@@ -2751,7 +2756,9 @@ impl Driver {
                 .iter()
                 .map(|opt| opt.as_ref().map(crate::oracle::CachedChannelStore::new))
                 .collect();
-            for (idx, (payment, completed)) in payments.iter_mut().zip(&mut completed).enumerate() {
+            for &idx in &active_indices {
+                let payment = &mut payments[idx];
+                let completed = &mut completed[idx];
                 self.observe_hold_reply(payment);
                 if *completed {
                     continue;
@@ -3031,6 +3038,7 @@ impl Driver {
                 *completed =
                     !unfinished && !active && self.runtime.node_available(payment.order.from);
             }
+            active_indices.retain(|&idx| !completed[idx] || payments[idx].hold_reply.is_some());
             drop(cached_stores);
             drop(raw_stores);
             peak = peak.max(in_flight);

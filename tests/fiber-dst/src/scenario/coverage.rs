@@ -61,9 +61,10 @@ pub fn run_coverage_fixture(name: &str, seed: u64) -> Result<Option<RunOutput>> 
         ),
         _ => return Ok(None),
     };
-    let trace = Trace::default();
+    let trace = Trace::with_mode(super::current_trace_mode());
     let coverage = CoverageTracker::default();
     coverage.register_default_never_gates();
+    let cluster_dump_cell = std::cell::RefCell::new(String::new());
 
     let result = crate::oracle::with_error_oracle(|oracle| {
         let state = fnn::simulation::run(seed ^ 0x0066_6962_6572, super::virtual_time, || {
@@ -87,6 +88,7 @@ pub fn run_coverage_fixture(name: &str, seed: u64) -> Result<Option<RunOutput>> 
                 (name == "shared-watchtower-contention").then_some(0),
             )?;
             oracle.register_secrets(&runtime.secrets);
+            trace.register_secrets(&runtime.secrets);
             let mut driver = Driver {
                 runtime,
                 chaos: None,
@@ -95,31 +97,43 @@ pub fn run_coverage_fixture(name: &str, seed: u64) -> Result<Option<RunOutput>> 
             driver
                 .runtime
                 .note(format_args!("seed={seed} fixture={name}"));
-            exercise(&mut driver)?;
-            driver.drain_external_watchtowers()?;
-            LivenessOracle::audit_universal(&driver.runtime)?;
-            StorageIntegrityOracle::audit(&driver.runtime)?;
-            oracle.audit_secret_hygiene(&driver.runtime, &trace.borrow(), &coverage)?;
-            Ok::<_, anyhow::Error>(compute_state_digest(&driver.runtime))
+            let inner = (|| -> Result<String> {
+                exercise(&mut driver)?;
+                driver.drain_external_watchtowers()?;
+                LivenessOracle::audit_universal(&driver.runtime)?;
+                StorageIntegrityOracle::audit(&driver.runtime)?;
+                oracle.audit_secret_hygiene(&driver.runtime, &trace, &coverage)?;
+                Ok(compute_state_digest(&driver.runtime))
+            })();
+            if inner.is_err() {
+                *cluster_dump_cell.borrow_mut() = driver.runtime.dump_cluster_table();
+            }
+            inner
         })?;
         oracle.check(0, &coverage)?;
         Ok::<_, anyhow::Error>(state)
     });
     let state_digest = result.with_context(|| {
-        let events = trace.borrow();
-        format!("{name} seed {seed}\n{}", events.join("\n"))
+        let dump = cluster_dump_cell.borrow();
+        let tail = trace.tail_text(256);
+        if dump.is_empty() {
+            format!("{name} seed {seed}\n{tail}")
+        } else {
+            format!("{name} seed {seed}\n{dump}{tail}")
+        }
     })?;
-    let trace = trace.take();
+    let trace_digest = trace.finalize_digest();
+    let trace_lines = trace.take_lines();
     Ok(Some(RunOutput {
         report: RunReport {
             scenario: name.to_owned(),
             seed,
-            trace_digest: digest_lines(&trace),
+            trace_digest,
             state_digest,
             faults: coverage.fault_entries(),
             coverage: coverage.snapshot_hits(),
             never_gates: coverage.snapshot_never_gates(),
         },
-        trace,
+        trace: trace_lines,
     }))
 }

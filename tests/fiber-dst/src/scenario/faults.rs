@@ -25,6 +25,7 @@ mod window;
 pub(super) use chaos::metadata_batch_write;
 pub(super) use chaos::{Chaos, FaultCategory, PostExpiryBurstKind};
 pub use chaos::{with_fault_profile_override, FaultProfile};
+pub(crate) use chaos::current_fault_profile_override;
 pub(super) use injection::{Fault, Injection, MailboxTarget, ProtocolPoint};
 pub(super) use window::{schedule_fault_windows, FaultWindow};
 
@@ -59,13 +60,7 @@ impl Driver {
 
     fn run_single_wave_closing_cut(&mut self, point: ProtocolPoint) -> Result<()> {
         self.drain_external_watchtowers()?;
-        if let Some(violation) = self
-            .runtime
-            .trace
-            .borrow()
-            .iter()
-            .find(|line| line.contains("ORACLE VIOLATION: external watchtower accepted"))
-        {
+        if let Some(violation) = self.runtime.trace.oracle_violation() {
             return Err(anyhow!("{violation}"));
         }
         let Some((closer, peer)) = self.runtime.links.keys().copied().find(|&(a, b)| {

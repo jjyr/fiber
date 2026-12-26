@@ -10,10 +10,11 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 use tokio::sync::oneshot;
 
 use crate::harness::{Harness, HarnessOptions, LspSetup, EPOCH, TICK};
-use crate::host::Trace;
+use crate::host::{Trace, TraceMode};
 use crate::tower::TowerMode;
 
 pub use self::faults::{with_fault_profile_override, FaultProfile};
+pub(crate) use self::faults::current_fault_profile_override;
 
 mod adversarial;
 mod byzantine;
@@ -69,6 +70,25 @@ thread_local! {
     static DRIVER_ELAPSED_MS: Cell<u64> = const { Cell::new(0) };
     static RUNTIME_NODE_MAP: RefCell<HashMap<tokio::runtime::Id, usize>> = RefCell::new(HashMap::new());
     static NODE_CLOCK_SKEW_MS: RefCell<BTreeMap<usize, i64>> = const { RefCell::new(BTreeMap::new()) };
+    static TRACE_MODE_OVERRIDE: Cell<TraceMode> = const { Cell::new(TraceMode::Full) };
+}
+
+/// Run `f` with a specific [`TraceMode`] (`Full`, `Short`, or `Digest`) active for all
+/// `run_with_report` / `run_coverage_fixture` invocations on the current thread.
+pub fn with_trace_mode<R>(mode: TraceMode, f: impl FnOnce() -> R) -> R {
+    struct Guard(TraceMode);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TRACE_MODE_OVERRIDE.set(self.0);
+        }
+    }
+    let prev = TRACE_MODE_OVERRIDE.replace(mode);
+    let _guard = Guard(prev);
+    f()
+}
+
+pub(crate) fn current_trace_mode() -> TraceMode {
+    TRACE_MODE_OVERRIDE.get()
 }
 
 /// Associate the active Turmoil host Tokio runtime with node `index` so per-node clock skew applies
@@ -351,10 +371,11 @@ pub fn run(scenario: Scenario, seed: u64) -> Result<Vec<String>> {
 /// Exercise real Fiber actors and return both the logical replay trace and structured
 /// armed-vs-fired telemetry + deterministic state/trace digests.
 pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::RunOutput> {
-    let trace = Trace::default();
+    let trace = Trace::with_mode(current_trace_mode());
     let coverage = crate::oracle::CoverageTracker::default();
     coverage.register_default_never_gates();
     let state_digest_cell = std::cell::RefCell::new(String::new());
+    let cluster_dump_cell = std::cell::RefCell::new(String::new());
     let disk_fault_hit_cell = std::cell::Cell::new(0u8);
     let result: Result<()> = crate::oracle::with_error_oracle(|error_oracle| {
         let run_result = simulation::run(seed ^ 0x0066_6962_6572, virtual_time, || {
@@ -637,6 +658,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                     }
                 }
                 error_oracle.register_secrets(&runtime.secrets);
+                trace.register_secrets(&runtime.secrets);
                 let mut driver = Driver {
                     runtime,
                     chaos: None,
@@ -648,6 +670,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                         "shared external watchtower enabled server={server}"
                     ));
                 }
+                let exec_result: Result<()> = (|| {
                 driver.runtime.note(format_args!(
                     "fiber={} seed={seed} scenario={scenario:?}",
                     fnn::get_git_version()
@@ -888,7 +911,7 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                 }
                 error_oracle.audit_secret_hygiene(
                     &driver.runtime,
-                    &trace.borrow(),
+                    &trace,
                     &driver.coverage,
                 )?;
                 let prod_nonce_reuses = fnn::simulation::musig2_nonce_reuses();
@@ -926,6 +949,11 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
                 *state_digest_cell.borrow_mut() =
                     crate::oracle::compute_state_digest(&driver.runtime);
                 Ok(())
+                })();
+                if exec_result.is_err() {
+                    *cluster_dump_cell.borrow_mut() = driver.runtime.dump_cluster_table();
+                }
+                exec_result
                     },
                 )
             })
@@ -934,9 +962,17 @@ pub fn run_with_report(scenario: Scenario, seed: u64) -> Result<crate::oracle::R
         error_oracle.check(disk_fault_hit_cell.get(), &coverage)?;
         Ok(())
     });
-    result.with_context(|| trace.borrow().join("\n"))?;
-    let trace_lines = trace.take();
-    let trace_digest = crate::oracle::digest_lines(&trace_lines);
+    result.with_context(|| {
+        let dump = cluster_dump_cell.borrow();
+        let tail = trace.tail_text(256);
+        if dump.is_empty() {
+            tail
+        } else {
+            format!("{dump}{tail}")
+        }
+    })?;
+    let trace_digest = trace.finalize_digest();
+    let trace_lines = trace.take_lines();
     let report = crate::oracle::RunReport {
         scenario: format!("{scenario:?}"),
         seed,

@@ -685,7 +685,7 @@ impl Driver {
         for _ in 0..15 {
             self.step()?;
         }
-        let trace_len_before = self.runtime.trace.borrow().len();
+        let ann_watch = self.runtime.trace.watch_matching("AnnouncementSignatures");
 
         // Disconnect & reconnect twice, then crash & restart node 0!
         for _ in 0..2 {
@@ -703,11 +703,7 @@ impl Driver {
             self.wait_online(0, 1, ch)?;
         }
         // Verify ZERO `AnnouncementSignatures` frames were replayed on already-ready channels!
-        let replayed: Vec<String> = self.runtime.trace.borrow()[trace_len_before..]
-            .iter()
-            .filter(|line| line.contains("AnnouncementSignatures"))
-            .cloned()
-            .collect();
+        let replayed: Vec<String> = ann_watch.matches();
         ensure!(
             replayed.is_empty(),
             "ORACLE VIOLATION (bug-270c850d/7a61b748): AnnouncementSignatures replayed on ready channels: {replayed:?}"

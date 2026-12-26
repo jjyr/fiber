@@ -46,9 +46,9 @@ pub(crate) struct Harness {
     snapshots: RefCell<BTreeMap<(usize, Hash256), ChannelSnapshot>>,
     channel_id_cache: RefCell<ChannelIdCache>,
     pub(crate) recorded_hold_deadlines: RefCell<BTreeMap<(usize, Hash256, Hash256, u64), u64>>,
-    pub(crate) hold_deadline_audit_watermarks: RefCell<BTreeMap<usize, (u64, u64)>>,
-    last_store_audit_write_ops: RefCell<Vec<u64>>,
-    last_wt_audit_write_ops: RefCell<Vec<u64>>,
+    pub(crate) hold_deadline_audit_watermarks: RefCell<HoldDeadlineWatermarks>,
+    last_store_audit_batches: RefCell<Vec<u64>>,
+    last_wt_audit_batches: RefCell<Vec<u64>>,
     pub(crate) links: BTreeMap<(usize, usize), LinkControl>,
     pub(crate) chain: SimulatedChain,
     pub(crate) chain_access: Vec<SimulatedChainAccess>,
@@ -71,11 +71,12 @@ pub(crate) struct Harness {
     pub(crate) captured_gossip: Option<Vec<(usize, BroadcastMessageWithTimestamp)>>,
 }
 
-type ChannelIdCache = BTreeMap<usize, (u64, u64, Vec<Hash256>)>;
+type HoldDeadlineWatermarks = BTreeMap<usize, (u64, (u64, u64))>;
+type ChannelIdCache = BTreeMap<usize, (u64, (u64, u64), Vec<Hash256>)>;
 
 struct ChannelSnapshot {
     generation: u64,
-    write_ops: u64,
+    channel_version: (u64, u64),
     records: simulation::ChannelRecords,
     state: Rc<ChannelActorState>,
 }
@@ -343,8 +344,8 @@ impl Harness {
             channel_id_cache: RefCell::default(),
             recorded_hold_deadlines: RefCell::default(),
             hold_deadline_audit_watermarks: RefCell::default(),
-            last_store_audit_write_ops: RefCell::new(vec![0; count]),
-            last_wt_audit_write_ops: RefCell::new(vec![0; count]),
+            last_store_audit_batches: RefCell::new(vec![0; count]),
+            last_wt_audit_batches: RefCell::new(vec![0; count]),
             links,
             chain,
             chain_access,
@@ -370,8 +371,93 @@ impl Harness {
     pub(crate) fn note(&self, event: impl std::fmt::Display) {
         let ms = self.world.elapsed().as_millis();
         self.trace
-            .borrow_mut()
-            .push(format!("driver +{ms:05}ms {event}"));
+            .push_formatted(format_args!("driver +{ms:05}ms {event}"));
+    }
+
+    /// Format a TigerBeetle-style compact single-line-per-node cluster state summary for failure
+    /// diagnostics without mutating simulation state or injecting disk faults.
+    pub(crate) fn dump_cluster_table(&self) -> String {
+        use std::fmt::Write as _;
+        let _fault_guard = crate::sqlite_vfs::DriverFaultGuard::new();
+        let ms = self.world.elapsed().as_millis();
+        let tip = self.chain.tip_number();
+        let min_fee = self.chain.min_fee_rate();
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "=== Cluster State @ +{ms}ms (step={}, tip=#{tip}, min_fee_rate={min_fee}) ===",
+            self.step_count
+        );
+        let _ = writeln!(
+            out,
+            "Node | Status  | Gen | Links        | Ready | Closed | InflightTLC | Hold | Writes | Batches | DiskFault"
+        );
+        let nodes = self.nodes.borrow();
+        for (idx, slot) in nodes.iter().enumerate().take(self.peers.len()) {
+            let name = NAMES[idx];
+            let status = if slot.storage_failed {
+                "DB_FAIL"
+            } else if slot.node.is_some() {
+                "ONLINE"
+            } else {
+                "OFFLINE"
+            };
+            let links: String = slot
+                .connected
+                .iter()
+                .filter_map(|&p| NAMES.get(p).copied())
+                .collect::<Vec<_>>()
+                .join(",");
+            let (status, ready, closed, inflight_tlcs, holds) =
+                if let Some(live) = slot.node.as_ref().filter(|_| {
+                    !slot.storage_failed && self.disks[idx].fatal_hit().is_none()
+                }) {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let states = live.store.get_all_channel_states();
+                        let ready = states
+                            .iter()
+                            .filter(|s| s.state == ChannelState::ChannelReady)
+                            .count();
+                        let closed = states.iter().filter(|s| s.is_closed()).count();
+                        let tlcs: usize = states
+                            .iter()
+                            .map(|s| {
+                                s.tlc_state.offered_tlcs.tlcs.len()
+                                    + s.tlc_state.received_tlcs.tlcs.len()
+                            })
+                            .sum();
+                        let holds: usize = live
+                            .store
+                            .get_node_hold_tlcs()
+                            .values()
+                            .map(Vec::len)
+                            .sum();
+                        (ready, closed, tlcs, holds)
+                    })) {
+                        Ok((r, c, t, h)) => (status, r, c, t, h),
+                        Err(_) => ("POISON", 0, 0, 0, 0),
+                    }
+                } else {
+                    (status, 0, 0, 0, 0)
+                };
+            let disk_fault = self.disks[idx]
+                .fatal_hit()
+                .or_else(|| self.disks[idx].armed())
+                .map(|f| format!("{f:?}"))
+                .unwrap_or_else(|| "none".to_string());
+            let _ = writeln!(
+                out,
+                "{name:<4} | {status:<7} | {:>3} | {links:<12} | {:>5} | {:>6} | {:>11} | {:>4} | {:>6} | {:>7} | {disk_fault}",
+                slot.generation,
+                ready,
+                closed,
+                inflight_tlcs,
+                holds,
+                self.disks[idx].write_ops(),
+                self.disks[idx].batch_commits(),
+            );
+        }
+        out
     }
 
     pub(crate) fn elapsed(&self) -> Duration {
@@ -430,33 +516,34 @@ impl Harness {
         Ok(())
     }
 
-    /// Continuous mid-run cross-prefix SQLite verification (sampled every 64 writes per node
-    /// across root stores, hosted tenant namespaces, and external watchtower stores).
+    /// Continuous mid-run cross-prefix SQLite verification (sampled every 64 committed write
+    /// batches per node across root stores, hosted tenant namespaces, and external watchtowers).
     fn audit_midrun_storage_and_recovery(&self) -> Result<()> {
-        const MIDRUN_STORE_AUDIT_WRITE_STRIDE: u64 = 64;
+        const MIDRUN_STORE_AUDIT_BATCH_STRIDE: u64 = 64;
+        const MIDRUN_WT_AUDIT_BATCH_STRIDE: u64 = 16;
         let _fault_guard = crate::sqlite_vfs::DriverFaultGuard::new();
 
         for (node, name) in NAMES.iter().enumerate().take(self.peers.len()) {
             if !self.node_available(node) || self.disks[node].fatal_hit().is_some() {
                 continue;
             }
-            let write_ops = self.disks[node].write_ops();
-            let last = self.last_store_audit_write_ops.borrow()[node];
-            if write_ops.saturating_sub(last) < MIDRUN_STORE_AUDIT_WRITE_STRIDE {
+            let batches = self.disks[node].batch_commits();
+            let last = self.last_store_audit_batches.borrow()[node];
+            if batches.saturating_sub(last) < MIDRUN_STORE_AUDIT_BATCH_STRIDE {
                 continue;
             }
-            self.last_store_audit_write_ops.borrow_mut()[node] = write_ops;
+            self.last_store_audit_batches.borrow_mut()[node] = batches;
             let store = self.store(node)?;
             simulation::verify_all_store_invariants(&store).map_err(|err| {
                 anyhow!(
-                    "MidRunStorageChecker: node {name} violated cross-prefix store invariants at write_ops={write_ops}: {err}",
+                    "MidRunStorageChecker: node {name} violated cross-prefix store invariants at batch_commits={batches}: {err}",
                 )
             })?;
             for ns in store.hosted_tenant_namespaces() {
                 let tstore = store.namespaced(ns.clone());
                 simulation::verify_all_store_invariants(&tstore).map_err(|err| {
                     anyhow!(
-                        "MidRunStorageChecker: node {name} tenant {ns:?} violated cross-prefix store invariants at write_ops={write_ops}: {err}",
+                        "MidRunStorageChecker: node {name} tenant {ns:?} violated cross-prefix store invariants at batch_commits={batches}: {err}",
                     )
                 })?;
             }
@@ -474,16 +561,16 @@ impl Harness {
                 if disk.fatal_hit().is_some() {
                     continue;
                 }
-                let write_ops = disk.write_ops();
-                let last = self.last_wt_audit_write_ops.borrow()[idx];
-                if write_ops.saturating_sub(last) < MIDRUN_STORE_AUDIT_WRITE_STRIDE {
+                let batches = disk.batch_commits();
+                let last = self.last_wt_audit_batches.borrow()[idx];
+                if batches.saturating_sub(last) < MIDRUN_WT_AUDIT_BATCH_STRIDE {
                     continue;
                 }
-                self.last_wt_audit_write_ops.borrow_mut()[idx] = write_ops;
+                self.last_wt_audit_batches.borrow_mut()[idx] = batches;
                 if let Some(tstore) = tower.store.borrow().clone() {
                     simulation::verify_all_store_invariants(&tstore).map_err(|err| {
                         anyhow!(
-                            "MidRunStorageChecker: external watchtower {} violated store invariants at write_ops={write_ops}: {err}",
+                            "MidRunStorageChecker: external watchtower {} violated store invariants at batch_commits={batches}: {err}",
                             tower.name()
                         )
                     })?;
@@ -668,19 +755,18 @@ impl Harness {
         if nodes[node].storage_failed || self.disks[node].fatal_hit().is_some() {
             return None;
         }
+        let store = &nodes[node].node.as_ref()?.store;
         let generation = nodes[node].generation;
-        let write_ops = self.disks[node].write_ops();
+        let channel_version = self.disks[node].channel_version(channel);
         let key = (node, *channel);
         {
             let snapshots = self.snapshots.borrow();
-            if let Some(previous) = snapshots
-                .get(&key)
-                .filter(|previous| previous.generation == generation && previous.write_ops == write_ops)
-            {
+            if let Some(previous) = snapshots.get(&key).filter(|previous| {
+                previous.generation == generation && previous.channel_version == channel_version
+            }) {
                 return Some(previous.state.clone());
             }
         }
-        let store = &nodes[node].node.as_ref()?.store;
         let Some(records) = simulation::channel_records(store, channel) else {
             self.snapshots.borrow_mut().remove(&key);
             return None;
@@ -689,7 +775,7 @@ impl Harness {
         if let Some(previous) = snapshots.get_mut(&key) {
             if previous.records == records {
                 previous.generation = generation;
-                previous.write_ops = write_ops;
+                previous.channel_version = channel_version;
                 return Some(previous.state.clone());
             }
         }
@@ -700,7 +786,7 @@ impl Harness {
             key,
             ChannelSnapshot {
                 generation,
-                write_ops,
+                channel_version,
                 records,
                 state: state.clone(),
             },
@@ -716,19 +802,19 @@ impl Harness {
         {
             return Vec::new();
         }
+        let Some(live) = nodes[node].node.as_ref() else {
+            return Vec::new();
+        };
         let generation = nodes[node].generation;
-        let write_ops = self.disks[node].write_ops();
+        let list_version = self.disks[node].channel_list_version();
         {
             let cache = self.channel_id_cache.borrow();
-            if let Some((cached_gen, cached_ops, ids)) = cache.get(&node) {
-                if *cached_gen == generation && *cached_ops == write_ops {
+            if let Some((cached_gen, cached_ver, ids)) = cache.get(&node) {
+                if *cached_gen == generation && *cached_ver == list_version {
                     return ids.clone();
                 }
             }
         }
-        let Some(live) = nodes[node].node.as_ref() else {
-            return Vec::new();
-        };
         let mut ids: Vec<Hash256> = live
             .store
             .get_channel_states(None)
@@ -738,7 +824,7 @@ impl Harness {
         ids.sort_unstable();
         self.channel_id_cache
             .borrow_mut()
-            .insert(node, (generation, write_ops, ids.clone()));
+            .insert(node, (generation, list_version, ids.clone()));
         ids
     }
 
@@ -802,6 +888,7 @@ impl Harness {
         self.snapshots
             .get_mut()
             .retain(|(owner, _), _| *owner != node);
+        self.channel_id_cache.get_mut().remove(&node);
         let connected = {
             let mut nodes = self.nodes.borrow_mut();
             let slot = &mut nodes[node];

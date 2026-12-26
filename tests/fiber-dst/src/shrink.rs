@@ -6,7 +6,104 @@ use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 
-use crate::{run_with_report, RandomFaultPolicy, Scenario};
+use crate::{run_with_report, with_fault_profile_override, FaultProfile, RandomFaultPolicy, Scenario};
+
+/// Parse a seed specified either as a decimal `u64`, `0x`-prefixed hex `u64`, or a 40-char
+/// Git commit SHA (taking the first 16 hex digits as a big-endian `u64`).
+pub fn parse_seed_or_sha(raw: &str) -> Result<u64> {
+    let s = raw.trim();
+    if let Some(hex_str) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return u64::from_str_radix(hex_str, 16)
+            .with_context(|| format!("invalid hex seed {raw}"));
+    }
+    if s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return u64::from_str_radix(&s[..16], 16)
+            .with_context(|| format!("invalid git SHA seed {raw}"));
+    }
+    s.parse::<u64>()
+        .with_context(|| format!("invalid seed {raw} (expected u64, 0xHEX, or 40-char git SHA)"))
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Complete `Scenario::Random` run configuration deterministically derived from a single `seed`.
+///
+/// Used by `fiber-dst random <seed>` (and `sweep`) when no explicit workload/policy override
+/// flags are passed, ensuring every single seed is self-describing and reproducible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivedRandomConfig {
+    pub payments: usize,
+    pub phases: usize,
+    pub fault_policy: RandomFaultPolicy,
+    pub lsp: bool,
+    pub fault_profile: FaultProfile,
+}
+
+impl DerivedRandomConfig {
+    pub fn from_seed(seed: u64) -> Self {
+        let r0 = splitmix64(seed ^ 0x4445_5249_5645_0001);
+        let r1 = splitmix64(r0);
+        let r2 = splitmix64(r1);
+        let r3 = splitmix64(r2);
+        const PAYMENT_BUCKETS: [usize; 5] = [32, 48, 64, 96, 128];
+        let payments = PAYMENT_BUCKETS[(r0 as usize) % PAYMENT_BUCKETS.len()];
+        let phases = (4 + (r1 as usize) % 5).min(payments);
+        let fault_policy = match r2 % 20 {
+            0..=14 => RandomFaultPolicy::Continuous,
+            15..=17 => RandomFaultPolicy::Payments,
+            _ => RandomFaultPolicy::Windows,
+        };
+        let lsp = !r3.is_multiple_of(5);
+        let fault_profile = FaultProfile::from_seed(seed);
+        Self {
+            payments,
+            phases,
+            fault_policy,
+            lsp,
+            fault_profile,
+        }
+    }
+}
+
+/// Structured failure fingerprint for clustering sweep failures and preventing shrink drift.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct FailureFingerprint {
+    pub category: String,
+    pub signature: String,
+    pub hash: String,
+}
+
+impl FailureFingerprint {
+    pub fn from_error(err: &str) -> Self {
+        let signature = error_signature(err);
+        let category = if let Some((prefix, _)) = signature.split_once(':') {
+            let trimmed = prefix.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 48 {
+                trimmed.to_owned()
+            } else {
+                "GeneralFailure".to_owned()
+            }
+        } else {
+            "GeneralFailure".to_owned()
+        };
+        let mut hasher = ckb_hash::new_blake2b();
+        hasher.update(signature.as_bytes());
+        let mut digest = [0u8; 32];
+        hasher.finalize(&mut digest);
+        let hash = hex::encode(&digest[..8]);
+        Self {
+            category,
+            signature,
+            hash,
+        }
+    }
+}
 
 /// Optional event-level subset filter used by `ddmin` shrinking and `--only-payments` /
 /// `--only-faults` CLI flags to isolate minimal failing payment orders and fault slots.
@@ -151,6 +248,7 @@ pub fn shrink_random_seed_ddmin(
         initial_policy,
         initial_lsp,
     )?;
+    let fault_profile = base.fault_profile;
     let scenario = Scenario::Random {
         payments: base.payments,
         phases: base.phases,
@@ -167,7 +265,9 @@ pub fn shrink_random_seed_ddmin(
                 allowed_payment_indices: Some(subset.iter().copied().collect()),
                 allowed_fault_indices: None,
             };
-            let (res, _) = with_schedule_filter(Some(filter), || run_with_report(scenario, seed));
+            let (res, _) = with_schedule_filter(Some(filter), || {
+                with_fault_profile_override(fault_profile, || run_with_report(scenario, seed))
+            });
             res.map(|_| ())
         }) {
             Ok(dd) => {
@@ -187,7 +287,7 @@ pub fn shrink_random_seed_ddmin(
             allowed_payment_indices: Some(payment_filter.clone()),
             allowed_fault_indices: None,
         }),
-        || run_with_report(scenario, seed),
+        || with_fault_profile_override(fault_profile, || run_with_report(scenario, seed)),
     );
     let fault_indices = if fault_count >= 2 {
         let all_faults: Vec<usize> = (0..fault_count).collect();
@@ -196,7 +296,9 @@ pub fn shrink_random_seed_ddmin(
                 allowed_payment_indices: Some(payment_filter.clone()),
                 allowed_fault_indices: Some(subset.iter().copied().collect()),
             };
-            let (res, _) = with_schedule_filter(Some(filter), || run_with_report(scenario, seed));
+            let (res, _) = with_schedule_filter(Some(filter), || {
+                with_fault_profile_override(fault_profile, || run_with_report(scenario, seed))
+            });
             res.map(|_| ())
         }) {
             Ok(dd) => {
@@ -225,6 +327,7 @@ pub struct ShrinkResult {
     pub phases: usize,
     pub fault_policy: RandomFaultPolicy,
     pub lsp: bool,
+    pub fault_profile: Option<FaultProfile>,
     pub error: String,
     pub attempts: usize,
 }
@@ -238,10 +341,18 @@ impl ShrinkResult {
             RandomFaultPolicy::Payments => " --chaos-payments",
         };
         let lsp_flag = if self.lsp { "" } else { " --no-lsp" };
+        let profile_flag = self
+            .fault_profile
+            .map(|p| format!(" --fault-profile {}", p.as_str()))
+            .unwrap_or_default();
         format!(
-            "fiber-dst random {} --payments {} --phases {}{}{}",
-            self.seed, self.payments, self.phases, policy, lsp_flag
+            "fiber-dst random {} --payments {} --phases {}{}{}{}",
+            self.seed, self.payments, self.phases, policy, lsp_flag, profile_flag
         )
+    }
+
+    pub fn fingerprint(&self) -> FailureFingerprint {
+        FailureFingerprint::from_error(&self.error)
     }
 }
 
@@ -444,6 +555,7 @@ where
         phases: best_phases,
         fault_policy: best_policy,
         lsp: best_lsp,
+        fault_profile: crate::scenario::current_fault_profile_override(),
         error: best_err,
         attempts,
     })
@@ -580,6 +692,203 @@ where
     })
 }
 
+/// Deterministic parallel Zeller `ddmin` delta-debugging.
+///
+/// Evaluates batches of up to `max_workers` untested candidates concurrently using
+/// `std::thread::scope`, then always selects the FIRST matching candidate in canonical order
+/// so the minimized subset is bit-for-bit identical to [`shrink_sequence_ddmin`].
+/// Note: spawned worker threads do not inherit caller thread-locals (`with_trace_mode`,
+/// `with_fault_profile_override`, `with_schedule_filter`); predicates that rely on them must
+/// install them inside `predicate`.
+pub fn shrink_sequence_ddmin_parallel<T, F>(
+    items: &[T],
+    max_workers: usize,
+    predicate: F,
+) -> Result<DdminResult<T>>
+where
+    T: Clone + Send + Sync,
+    F: Fn(&[T]) -> Result<()> + Sync,
+{
+    let workers = max_workers.max(1);
+    if workers == 1 {
+        return shrink_sequence_ddmin(items, predicate);
+    }
+    let mut attempts = 1usize;
+    let initial_err = match predicate(items) {
+        Ok(()) => bail!("initial sequence passed; nothing to shrink"),
+        Err(err) => err.root_cause().to_string(),
+    };
+    let initial_sig = error_signature(&initial_err);
+    let mut current: Vec<usize> = (0..items.len()).collect();
+    let mut best_err = initial_err;
+    let mut tested: HashSet<Vec<usize>> = HashSet::new();
+    tested.insert(current.clone());
+    let mut n = 2usize;
+    let mut complement_offset = 0usize;
+
+    let eval_batch = |batch: Vec<Vec<usize>>,
+                      attempts: &mut usize,
+                      tested: &mut HashSet<Vec<usize>>|
+     -> Option<(Vec<usize>, String)> {
+        let mut to_run: Vec<Vec<usize>> = Vec::new();
+        let mut seen_in_batch: HashSet<Vec<usize>> = HashSet::new();
+        for cand in batch {
+            if !tested.contains(&cand) && seen_in_batch.insert(cand.clone()) {
+                to_run.push(cand);
+            }
+        }
+        if to_run.is_empty() {
+            return None;
+        }
+        for chunk in to_run.chunks(workers) {
+            for cand in chunk {
+                tested.insert(cand.clone());
+            }
+            *attempts += chunk.len();
+            let outcomes: Vec<Option<String>> = std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|cand| {
+                        let pred = &predicate;
+                        let sig = &initial_sig;
+                        s.spawn(move || {
+                            let materialized: Vec<T> =
+                                cand.iter().map(|&i| items[i].clone()).collect();
+                            match pred(&materialized) {
+                                Err(err) => {
+                                    let text = err.root_cause().to_string();
+                                    (error_signature(&text) == *sig).then_some(text)
+                                }
+                                Ok(()) => None,
+                            }
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("ddmin worker panicked"))
+                    .collect()
+            });
+            for (cand, outcome) in chunk.iter().zip(outcomes) {
+                if let Some(text) = outcome {
+                    return Some((cand.clone(), text));
+                }
+            }
+        }
+        None
+    };
+
+    while current.len() >= 2 {
+        let len = current.len();
+        let parts = n.min(len);
+        let base_chunk = len / parts;
+        let remainder = len % parts;
+        let chunk_bounds = |idx: usize| -> (usize, usize) {
+            let start = idx * base_chunk + idx.min(remainder);
+            let size = base_chunk + usize::from(idx < remainder);
+            (start, start + size)
+        };
+
+        let chunk_cands: Vec<Vec<usize>> = (0..parts)
+            .filter_map(|idx| {
+                let (start, end) = chunk_bounds(idx);
+                let cand = &current[start..end];
+                (cand.len() < len).then(|| cand.to_vec())
+            })
+            .collect();
+        if let Some((winner, text)) = eval_batch(chunk_cands, &mut attempts, &mut tested) {
+            current = winner;
+            best_err = text;
+            n = 2;
+            complement_offset = 0;
+            continue;
+        }
+
+        if parts > 2 {
+            let start_offset = complement_offset % parts;
+            let comp_cands: Vec<(usize, Vec<usize>)> = (0..parts)
+                .filter_map(|step| {
+                    let idx = (start_offset + step) % parts;
+                    let (start, end) = chunk_bounds(idx);
+                    if start == 0 && end == len {
+                        return None;
+                    }
+                    let mut comp = Vec::with_capacity(len - (end - start));
+                    comp.extend_from_slice(&current[..start]);
+                    comp.extend_from_slice(&current[end..]);
+                    Some((idx, comp))
+                })
+                .collect();
+            let raw_comps: Vec<Vec<usize>> = comp_cands.iter().map(|(_, c)| c.clone()).collect();
+            if let Some((winner, text)) = eval_batch(raw_comps, &mut attempts, &mut tested) {
+                let win_idx = comp_cands
+                    .iter()
+                    .find_map(|(idx, c)| (*c == winner).then_some(*idx))
+                    .unwrap_or(0);
+                current = winner;
+                best_err = text;
+                n = (parts - 1).max(2);
+                complement_offset = win_idx;
+                continue;
+            }
+        }
+
+        if parts >= len {
+            break;
+        }
+        n = (parts * 2).min(len);
+        complement_offset = 0;
+    }
+
+    if current.len() == 1 {
+        if let Some((winner, text)) = eval_batch(vec![Vec::new()], &mut attempts, &mut tested) {
+            current = winner;
+            best_err = text;
+        }
+    }
+
+    let minimal: Vec<T> = current.into_iter().map(|i| items[i].clone()).collect();
+    Ok(DdminResult {
+        minimal,
+        error: best_err,
+        attempts,
+    })
+}
+
+/// Format a deterministic single-line regression corpus entry for `corpus/regressions.corpus`,
+/// sanitizing newlines in `note` so the entry can never split across lines or corrupt the file.
+pub fn format_corpus_entry(
+    seed: u64,
+    payments: usize,
+    phases: usize,
+    fault_policy: RandomFaultPolicy,
+    lsp: bool,
+    fault_profile: Option<FaultProfile>,
+    note: &str,
+) -> String {
+    let policy = match fault_policy {
+        RandomFaultPolicy::Windows => "",
+        RandomFaultPolicy::Continuous => " --chaos",
+        RandomFaultPolicy::Payments => " --chaos-payments",
+    };
+    let lsp_flag = if lsp { "" } else { " --no-lsp" };
+    let profile_flag = fault_profile
+        .map(|p| format!(" --fault-profile {}", p.as_str()))
+        .unwrap_or_default();
+    let sanitized_note: String = note
+        .trim()
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+        .collect();
+    if sanitized_note.is_empty() {
+        format!("random {seed} --payments {payments} --phases {phases}{policy}{lsp_flag}{profile_flag}")
+    } else {
+        format!(
+            "random {seed} --payments {payments} --phases {phases}{policy}{lsp_flag}{profile_flag} # {sanitized_note}"
+        )
+    }
+}
+
 /// Shrink a failing `Scenario::Random` seed directly against the real simulation runner.
 /// Never conflates unrelated `assert_coverage()` telemetry errors with a protocol/oracle failure.
 pub fn shrink_random_seed(
@@ -649,6 +958,7 @@ pub struct CorpusEntry {
     pub label: String,
     pub scenario: Scenario,
     pub seed: u64,
+    pub fault_profile: Option<FaultProfile>,
     pub is_fixture: bool,
     pub pending_pr: Option<String>,
     pub note: String,
@@ -702,8 +1012,7 @@ pub fn parse_corpus(contents: &str) -> Result<Vec<CorpusEntry>> {
                     "corpus line {line_no}: expected `fixture <name> <seed>`"
                 );
                 let name = tokens[1];
-                let seed: u64 = tokens[2]
-                    .parse()
+                let seed = parse_seed_or_sha(tokens[2])
                     .with_context(|| format!("corpus line {line_no}: invalid seed"))?;
                 let scenario = parse_fixture_scenario(name)?;
                 let pending_pr = extract_pending_pr(&note);
@@ -711,6 +1020,7 @@ pub fn parse_corpus(contents: &str) -> Result<Vec<CorpusEntry>> {
                     label: format!("fixture {name} {seed}"),
                     scenario,
                     seed,
+                    fault_profile: None,
                     is_fixture: true,
                     pending_pr,
                     note,
@@ -721,13 +1031,20 @@ pub fn parse_corpus(contents: &str) -> Result<Vec<CorpusEntry>> {
                     tokens.len() >= 2,
                     "corpus line {line_no}: expected `random <seed> [flags...]`"
                 );
-                let seed: u64 = tokens[1]
-                    .parse()
+                let seed = parse_seed_or_sha(tokens[1])
                     .with_context(|| format!("corpus line {line_no}: invalid seed"))?;
-                let mut payments = 128usize;
-                let mut phases = 8usize;
-                let mut fault_policy = RandomFaultPolicy::Windows;
-                let mut lsp = true;
+                let derived = DerivedRandomConfig::from_seed(seed);
+                let has_explicit = tokens.len() > 2;
+                let mut payments = if has_explicit { 128 } else { derived.payments };
+                let mut phases = if has_explicit { 8 } else { derived.phases };
+                let mut fault_policy = if has_explicit {
+                    RandomFaultPolicy::Windows
+                } else {
+                    derived.fault_policy
+                };
+                let mut lsp = if has_explicit { true } else { derived.lsp };
+                let mut fault_profile: Option<FaultProfile> =
+                    (!has_explicit).then_some(derived.fault_profile);
                 let mut i = 2;
                 while i < tokens.len() {
                     match tokens[i] {
@@ -752,6 +1069,13 @@ pub fn parse_corpus(contents: &str) -> Result<Vec<CorpusEntry>> {
                         "--chaos" => fault_policy = RandomFaultPolicy::Continuous,
                         "--chaos-payments" => fault_policy = RandomFaultPolicy::Payments,
                         "--no-lsp" => lsp = false,
+                        "--fault-profile" => {
+                            i += 1;
+                            let raw = tokens.get(i).with_context(|| {
+                                format!("corpus line {line_no}: missing --fault-profile")
+                            })?;
+                            fault_profile = Some(FaultProfile::parse(raw)?);
+                        }
                         other => bail!("corpus line {line_no}: unexpected token `{other}`"),
                     }
                     i += 1;
@@ -766,6 +1090,7 @@ pub fn parse_corpus(contents: &str) -> Result<Vec<CorpusEntry>> {
                         lsp,
                     },
                     seed,
+                    fault_profile,
                     is_fixture: false,
                     pending_pr,
                     note,
@@ -992,14 +1317,160 @@ mod tests {
     #[test]
     fn corpus_parses_pending_pr_tag_for_unmerged_fix_entries() {
         let text = "\
-            random 4 --payments 16 --phases 3 --chaos # pending-pr:fix/watchtower-prefix-spam wait for merge\n\
+            random 4 --payments 16 --phases 3 --chaos --fault-profile watchtower-hostile # pending-pr:fix/watchtower-prefix-spam wait for merge\n\
+            random 99 # single-seed derived\n\
             fixture multihop 42 # already merged\n";
         let entries = parse_corpus(text).unwrap();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         assert_eq!(
             entries[0].pending_pr.as_deref(),
             Some("fix/watchtower-prefix-spam")
         );
-        assert_eq!(entries[1].pending_pr, None);
+        assert_eq!(
+            entries[0].fault_profile,
+            Some(crate::FaultProfile::WatchtowerHostile)
+        );
+        let derived = super::DerivedRandomConfig::from_seed(99);
+        assert_eq!(entries[1].fault_profile, Some(derived.fault_profile));
+        assert_eq!(entries[2].pending_pr, None);
+    }
+
+    #[test]
+    fn parse_seed_or_sha_accepts_decimal_hex_and_git_sha() {
+        assert_eq!(super::parse_seed_or_sha("42").unwrap(), 42);
+        assert_eq!(super::parse_seed_or_sha("0xdeadbeef").unwrap(), 0xdeadbeef);
+        assert_eq!(
+            super::parse_seed_or_sha("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            0x0123_4567_89ab_cdef
+        );
+        assert!(super::parse_seed_or_sha("not-a-seed").is_err());
+    }
+
+    #[test]
+    fn derived_random_config_is_deterministic_and_varied() {
+        let a = super::DerivedRandomConfig::from_seed(9001);
+        let b = super::DerivedRandomConfig::from_seed(9001);
+        assert_eq!(a, b);
+        let mut policies = std::collections::BTreeSet::new();
+        let mut profiles = std::collections::BTreeSet::new();
+        let mut payments = std::collections::BTreeSet::new();
+        for s in 1..=64u64 {
+            let cfg = super::DerivedRandomConfig::from_seed(s);
+            assert!(cfg.phases >= 1 && cfg.phases <= cfg.payments);
+            policies.insert(format!("{:?}", cfg.fault_policy));
+            profiles.insert(cfg.fault_profile.as_str());
+            payments.insert(cfg.payments);
+        }
+        assert!(policies.len() >= 2);
+        assert!(profiles.len() >= 3);
+        assert!(payments.len() >= 3);
+    }
+
+    #[test]
+    fn shrink_result_preserves_fault_profile_and_parallel_ddmin_matches_sequential() {
+        let res = super::ShrinkResult {
+            seed: 77,
+            payments: 8,
+            phases: 2,
+            fault_policy: RandomFaultPolicy::Continuous,
+            lsp: false,
+            fault_profile: Some(crate::FaultProfile::ChainReorgStress),
+            error: "OracleX: mismatch 0x1234 on node 2".to_owned(),
+            attempts: 5,
+        };
+        assert_eq!(
+            res.cli_command(),
+            "fiber-dst random 77 --payments 8 --phases 2 --chaos --no-lsp --fault-profile chain-reorg-stress"
+        );
+        let fp = res.fingerprint();
+        assert_eq!(fp.category, "OracleX");
+        assert_eq!(fp.hash.len(), 16);
+
+        let items: Vec<usize> = (0..16).collect();
+        let pred = |subset: &[usize]| -> anyhow::Result<()> {
+            if subset.contains(&4) && subset.contains(&13) {
+                bail!("OracleX: pair conflict");
+            }
+            Ok(())
+        };
+        let seq = shrink_sequence_ddmin(&items, pred).unwrap();
+        let par = super::shrink_sequence_ddmin_parallel(&items, 4, pred).unwrap();
+        assert_eq!(seq.minimal, vec![4, 13]);
+        assert_eq!(par.minimal, seq.minimal);
+    }
+
+    #[test]
+    fn trace_modes_produce_bit_for_bit_identical_digest_and_preserve_secret_audit() {
+        use crate::host::{Trace, TraceMode};
+
+        let secret = "ab".repeat(32);
+        let mut digests = Vec::new();
+        for mode in [TraceMode::Full, TraceMode::Short, TraceMode::Digest] {
+            let trace = Trace::with_mode(mode);
+            trace.register_secrets(&[("test_key".to_owned(), secret.clone())]);
+            for i in 0..200 {
+                trace.push_formatted(format_args!("driver +{i:05}ms event seq={i}"));
+            }
+            digests.push(trace.finalize_digest());
+            assert_eq!(
+                trace.audit_secrets(&[("test_key".to_owned(), secret.clone())]),
+                None
+            );
+        }
+        assert_eq!(digests[0], digests[1]);
+        assert_eq!(digests[1], digests[2]);
+
+        // Sabotage check 1: leaking a 64-hex secret must be caught in Digest mode even after
+        // it has been evicted from the 128-line tail ring buffer.
+        let trace = Trace::with_mode(TraceMode::Digest);
+        trace.push_formatted(format_args!("driver +00000ms leaked {secret}"));
+        for i in 1..200 {
+            trace.push_formatted(format_args!("driver +{i:05}ms filler {i}"));
+        }
+        assert_eq!(
+            trace.audit_secrets(&[("unpaid_preimage".to_owned(), secret.clone())]),
+            Some("unpaid_preimage".to_owned())
+        );
+
+        // Sabotage check 2: 64-hex secret embedded inside a >64-hex blob (e.g. witness/onion)
+        // must also be caught in Digest mode after ring-buffer eviction.
+        let blob_trace = Trace::with_mode(TraceMode::Digest);
+        let blob = format!("deadbeef{secret}cafebabe");
+        blob_trace.push_formatted(format_args!("driver +00000ms blob={blob}"));
+        for i in 1..200 {
+            blob_trace.push_formatted(format_args!("driver +{i:05}ms filler {i}"));
+        }
+        assert_eq!(
+            blob_trace.audit_secrets(&[("embedded_preimage".to_owned(), secret)]),
+            Some("embedded_preimage".to_owned())
+        );
+
+        // Sabotage check 3: scoped TraceWatch captures lines even after 500 filler lines in
+        // Digest mode (never truncated by the 128-line tail ring buffer).
+        let watch_trace = Trace::with_mode(TraceMode::Digest);
+        let watch = watch_trace.watch_matching("AnnouncementSignatures");
+        watch_trace.push_formatted(format_args!(
+            "host +00010ms A receive from B AnnouncementSignatures deadbeef"
+        ));
+        for i in 0..500 {
+            watch_trace.push_formatted(format_args!("driver +{i:05}ms noise {i}"));
+        }
+        assert_eq!(watch.matches().len(), 1);
+        assert!(watch.any(|l| l.contains("AnnouncementSignatures")));
+
+        // Verify format_corpus_entry sanitizes multi-line notes and round-trips through parse_corpus.
+        let formatted = super::format_corpus_entry(
+            1234,
+            16,
+            4,
+            RandomFaultPolicy::Continuous,
+            true,
+            Some(crate::FaultProfile::WatchtowerHostile),
+            "line1\nline2\r\nline3",
+        );
+        assert!(!formatted.contains('\n') && !formatted.contains('\r'));
+        let parsed = parse_corpus(&formatted).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].seed, 1234);
     }
 }

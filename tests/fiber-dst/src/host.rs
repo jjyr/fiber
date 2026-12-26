@@ -1,9 +1,10 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{hash_map::DefaultHasher, BTreeSet, HashMap, VecDeque};
+use std::collections::{hash_map::DefaultHasher, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -183,7 +184,365 @@ impl SimulatedGossipTransport for SimulatedGossipLinkTransport {
     }
 }
 
-pub(crate) type Trace = Rc<RefCell<Vec<String>>>;
+/// Controls how much of the logical event trace is retained in memory.
+///
+/// All three modes compute the exact same streaming `blake2b-256` (`CkbHash`) digest over
+/// every recorded event line, so `trace_digest` is bit-for-bit identical across modes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TraceMode {
+    /// Retain every event line in memory (default for `random`, `fixture`, and `replay.rs`).
+    #[default]
+    Full,
+    /// Retain only a rolling tail ring buffer (512 lines) plus streaming digest and secret checks.
+    Short,
+    /// Zero-allocation streaming digest + 128-line tail ring buffer for failure context dumps.
+    Digest,
+}
+
+impl TraceMode {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "full" => Ok(Self::Full),
+            "short" => Ok(Self::Short),
+            "digest" => Ok(Self::Digest),
+            other => bail!("invalid --trace mode '{other}' (expected: full, short, digest)"),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Short => "short",
+            Self::Digest => "digest",
+        }
+    }
+
+    const fn ring_capacity(self) -> usize {
+        match self {
+            Self::Full => 0,
+            Self::Short => 512,
+            Self::Digest => 128,
+        }
+    }
+}
+
+/// Scoped live watcher capturing every trace line containing `needle` regardless of `TraceMode`
+/// (`Full`, `Short`, or `Digest`), so oracle assertions never lose events to ring-buffer eviction.
+pub(crate) struct TraceWatch {
+    lines: Rc<RefCell<Vec<String>>>,
+}
+
+impl TraceWatch {
+    pub(crate) fn matches(&self) -> Vec<String> {
+        self.lines.borrow().clone()
+    }
+
+    pub(crate) fn any(&self, pred: impl Fn(&str) -> bool) -> bool {
+        self.lines.borrow().iter().any(|l| pred(l))
+    }
+}
+
+struct TraceInner {
+    mode: TraceMode,
+    hasher: Option<ckb_hash::Blake2b>,
+    finalized_digest: Option<String>,
+    total_count: usize,
+    lines: Vec<String>,
+    tail: VecDeque<(usize, String)>,
+    scratch: String,
+    oracle_violation: Option<String>,
+    registered_other_lower: Vec<(String, String)>,
+    leaked_secret: Option<String>,
+    seen_64_hex: HashSet<[u8; 32]>,
+    seen_long_hex: HashSet<String>,
+    watchers: Vec<(&'static str, Weak<RefCell<Vec<String>>>)>,
+}
+
+impl Default for TraceInner {
+    fn default() -> Self {
+        Self::new(TraceMode::Full)
+    }
+}
+
+impl TraceInner {
+    fn new(mode: TraceMode) -> Self {
+        Self {
+            mode,
+            hasher: Some(ckb_hash::new_blake2b()),
+            finalized_digest: None,
+            total_count: 0,
+            lines: Vec::new(),
+            tail: VecDeque::with_capacity(mode.ring_capacity()),
+            scratch: String::with_capacity(256),
+            oracle_violation: None,
+            registered_other_lower: Vec::new(),
+            leaked_secret: None,
+            seen_64_hex: HashSet::new(),
+            seen_long_hex: HashSet::new(),
+            watchers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Trace(Rc<RefCell<TraceInner>>);
+
+impl Trace {
+    pub(crate) fn with_mode(mode: TraceMode) -> Self {
+        Self(Rc::new(RefCell::new(TraceInner::new(mode))))
+    }
+
+    /// Register a scoped live watcher that captures every subsequent trace line containing
+    /// `needle`, across all `TraceMode`s (`Full`, `Short`, and `Digest`). Automatically unregisters
+    /// when the returned [`TraceWatch`] is dropped.
+    pub(crate) fn watch_matching(&self, needle: &'static str) -> TraceWatch {
+        let lines = Rc::new(RefCell::new(Vec::new()));
+        self.0
+            .borrow_mut()
+            .watchers
+            .push((needle, Rc::downgrade(&lines)));
+        TraceWatch { lines }
+    }
+
+    pub(crate) fn push_formatted(&self, args: std::fmt::Arguments<'_>) {
+        let mut inner_guard = self.0.borrow_mut();
+        let inner = &mut *inner_guard;
+        inner.scratch.clear();
+        let _ = inner.scratch.write_fmt(args);
+        if let Some(hasher) = inner.hasher.as_mut() {
+            hasher.update(inner.scratch.as_bytes());
+            hasher.update(b"\n");
+        }
+        let seq = inner.total_count;
+        inner.total_count = seq.saturating_add(1);
+        if inner.oracle_violation.is_none()
+            && inner
+                .scratch
+                .contains("ORACLE VIOLATION: external watchtower accepted")
+        {
+            inner.oracle_violation = Some(inner.scratch.clone());
+        }
+        if !inner.watchers.is_empty() {
+            let line = inner.scratch.as_str();
+            inner.watchers.retain(|(needle, weak)| {
+                let Some(buf) = weak.upgrade() else {
+                    return false;
+                };
+                if line.contains(needle) {
+                    buf.borrow_mut().push(line.to_owned());
+                }
+                true
+            });
+        }
+        match inner.mode {
+            TraceMode::Full => {
+                let line = inner.scratch.clone();
+                inner.lines.push(line);
+            }
+            TraceMode::Short | TraceMode::Digest => {
+                if inner.leaked_secret.is_none() && !inner.registered_other_lower.is_empty() {
+                    let scratch = inner.scratch.as_str();
+                    for (label, secret_lower) in &inner.registered_other_lower {
+                        if contains_ascii_ci(scratch, secret_lower) {
+                            inner.leaked_secret = Some(label.clone());
+                            break;
+                        }
+                    }
+                }
+                let bytes = inner.scratch.as_bytes();
+                let mut i = 0;
+                while i + 64 <= bytes.len() {
+                    if bytes[i].is_ascii_hexdigit()
+                        && (i == 0 || !bytes[i - 1].is_ascii_hexdigit())
+                    {
+                        let mut end = i;
+                        while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                            end += 1;
+                        }
+                        let run_len = end - i;
+                        if run_len == 64 {
+                            if let Some(decoded) = decode_64_hex_bytes(&bytes[i..end]) {
+                                inner.seen_64_hex.insert(decoded);
+                            }
+                        } else if run_len > 64 {
+                            if let Ok(s) = std::str::from_utf8(&bytes[i..end]) {
+                                inner.seen_long_hex.insert(s.to_ascii_lowercase());
+                            }
+                        }
+                        i = end;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let cap = inner.mode.ring_capacity();
+                let mut slot = if inner.tail.len() >= cap {
+                    inner.tail.pop_front().map(|(_, s)| s).unwrap_or_default()
+                } else {
+                    String::with_capacity(inner.scratch.len())
+                };
+                slot.clear();
+                slot.push_str(&inner.scratch);
+                inner.tail.push_back((seq, slot));
+            }
+        }
+    }
+
+    pub(crate) fn oracle_violation(&self) -> Option<String> {
+        self.0.borrow().oracle_violation.clone()
+    }
+
+    pub(crate) fn register_secrets(&self, secrets: &[(String, String)]) {
+        let mut inner = self.0.borrow_mut();
+        for (label, value) in secrets {
+            if value.is_empty() {
+                continue;
+            }
+            // Exact 64-hex secrets are checked in O(1) via `seen_64_hex` + `seen_long_hex`;
+            // keep only non-64-hex secrets (e.g., Biscuit tokens) in the per-line substring list.
+            if decode_64_hex_bytes(value.as_bytes()).is_none() {
+                inner
+                    .registered_other_lower
+                    .push((label.clone(), value.to_ascii_lowercase()));
+            }
+        }
+    }
+
+    pub(crate) fn audit_secrets(&self, secrets_lower: &[(String, String)]) -> Option<String> {
+        let inner = self.0.borrow();
+        if let Some(leaked) = &inner.leaked_secret {
+            return Some(leaked.clone());
+        }
+        match inner.mode {
+            TraceMode::Full => {
+                for line in &inner.lines {
+                    for (label, secret_hex) in secrets_lower {
+                        if contains_ascii_ci(line, secret_hex) {
+                            return Some(label.clone());
+                        }
+                    }
+                }
+                None
+            }
+            TraceMode::Short | TraceMode::Digest => {
+                for (label, secret_hex) in secrets_lower {
+                    if let Some(decoded) = decode_64_hex_bytes(secret_hex.as_bytes()) {
+                        if inner.seen_64_hex.contains(&decoded) {
+                            return Some(label.clone());
+                        }
+                        if inner
+                            .seen_long_hex
+                            .iter()
+                            .any(|long_hex| long_hex.contains(secret_hex.as_str()))
+                        {
+                            return Some(label.clone());
+                        }
+                    }
+                    if inner
+                        .tail
+                        .iter()
+                        .any(|(_, line)| contains_ascii_ci(line, secret_hex))
+                    {
+                        return Some(label.clone());
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    pub(crate) fn tail_text(&self, max_lines: usize) -> String {
+        let inner = self.0.borrow();
+        match inner.mode {
+            TraceMode::Full => {
+                if inner.lines.len() <= max_lines {
+                    inner.lines.join("\n")
+                } else {
+                    let start = inner.lines.len() - max_lines;
+                    format!(
+                        "... ({start} earlier trace lines omitted) ...\n{}",
+                        inner.lines[start..].join("\n")
+                    )
+                }
+            }
+            TraceMode::Short | TraceMode::Digest => {
+                let len = inner.tail.len();
+                let skip = len.saturating_sub(max_lines);
+                let omitted = inner.total_count.saturating_sub(len - skip);
+                let mut out = String::new();
+                if omitted > 0 {
+                    let _ = writeln!(
+                        out,
+                        "... ({omitted} earlier trace lines omitted; mode={}) ...",
+                        inner.mode.as_str()
+                    );
+                }
+                for (idx, (_, line)) in inner.tail.iter().skip(skip).enumerate() {
+                    if idx > 0 {
+                        out.push('\n');
+                    }
+                    out.push_str(line);
+                }
+                out
+            }
+        }
+    }
+
+    pub(crate) fn finalize_digest(&self) -> String {
+        let mut inner = self.0.borrow_mut();
+        if let Some(cached) = &inner.finalized_digest {
+            return cached.clone();
+        }
+        let digest = if let Some(hasher) = inner.hasher.take() {
+            let mut out = [0u8; 32];
+            hasher.finalize(&mut out);
+            hex::encode(out)
+        } else {
+            String::new()
+        };
+        inner.finalized_digest = Some(digest.clone());
+        digest
+    }
+
+    pub(crate) fn take_lines(&self) -> Vec<String> {
+        let mut inner = self.0.borrow_mut();
+        match inner.mode {
+            TraceMode::Full => std::mem::take(&mut inner.lines),
+            TraceMode::Short | TraceMode::Digest => {
+                inner.tail.drain(..).map(|(_, line)| line).collect()
+            }
+        }
+    }
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len())
+        .any(|w| w.iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+fn decode_64_hex_bytes(bytes: &[u8]) -> Option<[u8; 32]> {
+    if bytes.len() != 64 {
+        return None;
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+        out[idx] = (hex_val(chunk[0])? << 4) | hex_val(chunk[1])?;
+    }
+    Some(out)
+}
+
 pub(crate) type Nodes = Rc<RefCell<Vec<Slot>>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,9 +591,7 @@ pub(crate) const NAMES: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
 
 pub(crate) fn record(trace: &Trace, message: impl std::fmt::Display) {
     let ms = turmoil::sim_elapsed().unwrap_or_default().as_millis();
-    trace
-        .borrow_mut()
-        .push(format!("host +{ms:05}ms {message}"));
+    trace.push_formatted(format_args!("host +{ms:05}ms {message}"));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

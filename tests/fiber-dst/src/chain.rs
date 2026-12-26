@@ -104,6 +104,13 @@ impl SimulatedChain {
         self.auto_topup.store(enabled, Ordering::Relaxed);
     }
 
+    /// Current simulated CKB block tip height (read-only, poison-safe for failure diagnostics).
+    pub fn tip_number(&self) -> u64 {
+        use fnn::ckb::tests::test_utils::SimulatedChainDriver;
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        self.clock.current_tip(&state).number()
+    }
+
     /// Harness-only coinbase/faucet mint helper that injects initial UTXOs into
     /// `MockChainState` without bypassing `submit_transaction` script checks.
     pub fn mint_genesis_tx(&self, tx: TransactionView) -> Hash256 {
@@ -365,7 +372,10 @@ impl SimulatedChain {
 
     /// Return the current simulated mempool minimum fee rate in shannons/KB.
     pub fn min_fee_rate(&self) -> u64 {
-        self.state.read().unwrap().min_fee_rate
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .min_fee_rate
     }
 
     /// Return the peak simulated mempool minimum fee rate observed during this run (shannons/KB).

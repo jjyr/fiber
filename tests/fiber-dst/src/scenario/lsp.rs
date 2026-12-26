@@ -3434,7 +3434,7 @@ impl Driver {
         let mut untried = remaining;
         while let Some(candidate) = self.pick_public_payer(&untried, &inv_second.invoice_address)? {
             untried.retain(|&p| p != candidate);
-            let trace_len_before = self.runtime.trace.borrow().len();
+            let add_tlc_watch = self.runtime.trace.watch_matching("AddTlc");
             let _ = self.pay(
                 candidate,
                 SendPaymentCommand {
@@ -3459,13 +3459,9 @@ impl Driver {
                         .any(|d| d.tenant_id == *second_tenant);
                         let lsp_recv_prefix = format!("{} receive from ", NAMES[lsp_node]);
                         let hash_tag = format!("payment={payment_hash}");
-                        let lsp_received_add_tlc = s.runtime.trace.borrow()[trace_len_before..]
-                            .iter()
-                            .any(|line| {
-                                line.contains(&lsp_recv_prefix)
-                                    && line.contains("AddTlc")
-                                    && line.contains(&hash_tag)
-                            });
+                        let lsp_received_add_tlc = add_tlc_watch.any(|line| {
+                            line.contains(&lsp_recv_prefix) && line.contains(&hash_tag)
+                        });
                         if delivery_recorded || lsp_received_add_tlc {
                             anyhow::bail!(
                                 "cross-tenant shared-hash violation: second tenant {} payment {payment_hash} failed after reaching LSP (concurrent={concurrent_collision}, delivery_recorded={delivery_recorded}, lsp_received_add_tlc={lsp_received_add_tlc})",
@@ -4026,7 +4022,7 @@ impl Driver {
         let mut buffered_payer = None;
         while let Some(candidate) = self.pick_public_payer(&untried, &inv2.invoice_address)? {
             untried.retain(|&p| p != candidate);
-            let trace_len_before = self.runtime.trace.borrow().len();
+            let add_tlc_watch = self.runtime.trace.watch_matching("AddTlc");
             let _ = self.pay(
                 candidate,
                 SendPaymentCommand {
@@ -4045,13 +4041,9 @@ impl Driver {
                     let delivery_recorded = s.lsp_delivery_now(payment_hash).is_some();
                     let lsp_recv_prefix = format!("{} receive from ", NAMES[lsp_node]);
                     let hash_tag = format!("payment={payment_hash}");
-                    let lsp_received_add_tlc = s.runtime.trace.borrow()[trace_len_before..]
-                        .iter()
-                        .any(|line| {
-                            line.contains(&lsp_recv_prefix)
-                                && line.contains("AddTlc")
-                                && line.contains(&hash_tag)
-                        });
+                    let lsp_received_add_tlc = add_tlc_watch.any(|line| {
+                        line.contains(&lsp_recv_prefix) && line.contains(&hash_tag)
+                    });
                     if delivery_recorded || lsp_received_add_tlc {
                         anyhow::bail!(
                             "cold SDK-2 payment {payment_hash} failed after reaching LSP (delivery_recorded={delivery_recorded}, lsp_received_add_tlc={lsp_received_add_tlc})"

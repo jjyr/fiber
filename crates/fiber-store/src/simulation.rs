@@ -24,6 +24,10 @@ pub trait BatchCommitHook: Send + Sync + Debug {
     fn should_flush_read_cache(&self) -> bool {
         false
     }
+
+    /// Invoked after a key put or delete commits to SQLite so simulation harnesses can maintain
+    /// fine-grained per-key / per-prefix dirty versions without invalidating unrelated caches.
+    fn on_key_mutated(&self, _key: &[u8]) {}
 }
 
 /// Pair of registered SQLite VFS name and its associated batch commit hook.

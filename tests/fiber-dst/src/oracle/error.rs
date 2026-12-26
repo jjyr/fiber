@@ -349,7 +349,7 @@ impl ErrorOracle {
     pub(crate) fn audit_secret_hygiene(
         &self,
         harness: &Harness,
-        trace_lines: &[String],
+        trace: &crate::host::Trace,
         coverage: &CoverageTracker,
     ) -> Result<()> {
         let mut secrets = harness.secrets.clone();
@@ -390,13 +390,9 @@ impl ErrorOracle {
             .map(|(label, s)| (label, s.to_ascii_lowercase()))
             .collect();
 
-        for line in trace_lines {
-            for (label, secret_hex) in &secrets_lower {
-                if contains_ascii_case_insensitive(line, secret_hex) {
-                    coverage.record_never_violation("never:secret_hygiene_violation");
-                    bail!("SecretHygieneOracle: secret {label} leaked into trace line");
-                }
-            }
+        if let Some(label) = trace.audit_secrets(&secrets_lower) {
+            coverage.record_never_violation("never:secret_hygiene_violation");
+            bail!("SecretHygieneOracle: secret {label} leaked into trace line");
         }
         // Scan captured ERROR entries and retained 64-hex tokens for unrevealed preimages.
         {
