@@ -687,12 +687,24 @@ where
                     }
                 }
 
-                // TODO: check announcement_signatures validity here.
                 let AnnouncementSignatures {
                     node_signature,
                     partial_signature,
                     ..
                 } = announcement_signatures;
+                let Some(unsigned_announcement) = state.build_unsigned_channel_announcement()
+                else {
+                    return Err(ProcessingChannelError::InvalidState(
+                        "Cannot verify AnnouncementSignatures before funding outpoint is available"
+                            .to_string(),
+                    ));
+                };
+                let message = unsigned_announcement.message_to_sign();
+                if !node_signature.verify(&state.remote_pubkey, &message) {
+                    return Err(ProcessingChannelError::InvalidParameter(
+                        "Invalid remote node signature in AnnouncementSignatures".to_string(),
+                    ));
+                }
                 state.update_remote_channel_announcement_signature(
                     node_signature,
                     partial_signature,
@@ -7118,13 +7130,40 @@ impl ChannelActorState {
         Some((channel_announcement, channel_update))
     }
 
+    fn build_unsigned_channel_announcement(&self) -> Option<ChannelAnnouncement> {
+        if !self.is_public() {
+            return None;
+        }
+        let channel_outpoint = self.get_funding_transaction_outpoint()?;
+        let capacity = match self.checked_liquid_capacity() {
+            Ok(capacity) => capacity,
+            Err(err) => {
+                error!("Failed to build channel announcement: {}", err);
+                return None;
+            }
+        };
+        let (node1_id, node2_id) = if self.local_is_node1() {
+            (self.local_pubkey, self.remote_pubkey)
+        } else {
+            (self.remote_pubkey, self.local_pubkey)
+        };
+        Some(ChannelAnnouncement::new_unsigned(
+            &node1_id,
+            &node2_id,
+            channel_outpoint,
+            get_chain_hash(),
+            &self.get_funding_lock_script_xonly_key(),
+            capacity,
+            self.funding_udt_type_script.clone(),
+        ))
+    }
+
     pub fn try_create_channel_announcement_message(&mut self) -> Option<ChannelAnnouncement> {
         if !self.is_public() {
             debug!("Ignoring non-public channel announcement");
             return None;
         }
 
-        let channel_outpoint = self.get_funding_transaction_outpoint()?;
         let mut channel_announcement = match self
             .public_channel_info
             .as_ref()
@@ -7136,30 +7175,7 @@ impl ChannelActorState {
             // party yet. We should try to complete the signatures next.
             Some(x) => x,
             // We have not created a channel announcement yet.
-            None => {
-                let capacity = match self.checked_liquid_capacity() {
-                    Ok(capacity) => capacity,
-                    Err(err) => {
-                        error!("Failed to build channel announcement: {}", err);
-                        return None;
-                    }
-                };
-                let (node1_id, node2_id) = if self.local_is_node1() {
-                    (self.local_pubkey, self.remote_pubkey)
-                } else {
-                    (self.remote_pubkey, self.local_pubkey)
-                };
-
-                ChannelAnnouncement::new_unsigned(
-                    &node1_id,
-                    &node2_id,
-                    channel_outpoint,
-                    get_chain_hash(),
-                    &self.get_funding_lock_script_xonly_key(),
-                    capacity,
-                    self.funding_udt_type_script.clone(),
-                )
-            }
+            None => self.build_unsigned_channel_announcement()?,
         };
 
         let local_nonce = self.get_channel_announcement_musig2_pubnonce();
@@ -7180,6 +7196,13 @@ impl ChannelActorState {
 
         let (remote_node_signature, remote_partial_signature) =
             self.get_remote_channel_announcement_signature()?;
+        if !remote_node_signature.verify(&self.remote_pubkey, &message) {
+            warn!(
+                "Rejecting invalid remote node signature for channel announcement {:?}",
+                self.get_id()
+            );
+            return None;
+        }
 
         if self.local_is_node1() {
             channel_announcement.node1_signature = Some(local_node_signature);

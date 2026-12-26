@@ -3516,14 +3516,15 @@ impl GossipMessageStore for Store {
             ]
             .concat(),
         )
-        .map(|v| {
+        .and_then(|v| {
             let v: [u8; 24] = v.try_into().expect("Invalid timestamp value length");
             let start_index = if is_node1 { 8 } else { 16 };
-            u64::from_be_bytes(
+            let timestamp = u64::from_be_bytes(
                 v[start_index..start_index + 8]
                     .try_into()
                     .expect("timestamp length valid, shown above"),
-            )
+            );
+            (timestamp != 0).then_some(timestamp)
         })
     }
 
@@ -3591,7 +3592,8 @@ impl GossipMessageStore for Store {
         let mut batch = self.batch();
         let message_id = BroadcastMessageID::ChannelUpdate(channel_update.channel_outpoint.clone());
 
-        // Remove old channel update if exists
+        // Remove old channel update if exists (unless the opposite direction shares the same
+        // millisecond cursor timestamp, in which case deleting would erase the other direction).
         if let Some(old_timestamp) = self.get_latest_channel_update_timestamp(
             &channel_update.channel_outpoint,
             channel_update.is_update_of_node_1(),
@@ -3600,16 +3602,22 @@ impl GossipMessageStore for Store {
                 // This is an outdated channel update, early return
                 return;
             }
-            // Delete old channel update
-            batch.delete(
-                [
-                    &[BROADCAST_MESSAGE_PREFIX],
-                    Cursor::new(old_timestamp, message_id.clone())
-                        .to_bytes()
-                        .as_slice(),
-                ]
-                .concat(),
+            let other_timestamp = self.get_latest_channel_update_timestamp(
+                &channel_update.channel_outpoint,
+                !channel_update.is_update_of_node_1(),
             );
+            if other_timestamp != Some(old_timestamp) {
+                // Delete old channel update
+                batch.delete(
+                    [
+                        &[BROADCAST_MESSAGE_PREFIX],
+                        Cursor::new(old_timestamp, message_id.clone())
+                            .to_bytes()
+                            .as_slice(),
+                    ]
+                    .concat(),
+                );
+            }
         }
 
         update_channel_timestamp(

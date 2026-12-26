@@ -337,8 +337,10 @@ pub trait GossipMessageStore {
                  self.get_broadcast_message_with_cursor(&Cursor::new(
                     timestamp,
                     BroadcastMessageID::ChannelUpdate(outpoint.clone()),
-                )).map(|message| match message {
-                    BroadcastMessageWithTimestamp::ChannelUpdate(channel_update) => channel_update,
+                )).and_then(|message| match message {
+                    BroadcastMessageWithTimestamp::ChannelUpdate(channel_update) => {
+                        (channel_update.is_update_of_node_1() == is_node1).then_some(channel_update)
+                    }
                     _ => panic!("get_latest_channel_update returned non-ChannelUpdate message from db: channel outpoint {:?}, is_node1 {:?}, message {:?}", outpoint, is_node1, message),
                 })
             })
@@ -4552,6 +4554,20 @@ fn verify_channel_update<S: GossipMessageStore>(
     channel_update: &ChannelUpdate,
     store: &S,
 ) -> Result<bool, VerifyBroadcastMessageError> {
+    if channel_update.chain_hash != get_chain_hash() {
+        return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
+            "Channel update chain hash mismatch: expected {:?}, got {:?}",
+            get_chain_hash(),
+            channel_update.chain_hash
+        )));
+    }
+    let max_ts = max_acceptable_gossip_message_timestamp();
+    if channel_update.timestamp > max_ts {
+        return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
+            "Channel update timestamp {} exceeds max acceptable {}",
+            channel_update.timestamp, max_ts
+        )));
+    }
     if channel_update.tlc_fee_proportional_millionths > u64::MAX as u128 {
         return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
             "Channel update fee rate exceeds u64::MAX: {}, channel update: {:?}",
@@ -4563,7 +4579,7 @@ fn verify_channel_update<S: GossipMessageStore>(
     {
         if existing == *channel_update {
             return Ok(true);
-        } else {
+        } else if existing.is_update_of_node_1() == channel_update.is_update_of_node_1() {
             return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
                 "Channel update message already exists but mismatched: {:?}, existing: {:?}",
                 &channel_update, &existing
@@ -4913,38 +4929,95 @@ where
             }
             GossipActorMessage::TryBroadcastMessages(messages) => {
                 trace!("Trying to broadcast message: {:?}", &messages);
-                let validated_messages: Vec<BroadcastMessageWithTimestamp> = messages
-                    .into_iter()
-                    .filter(|msg| match msg {
-                        BroadcastMessageWithTimestamp::ChannelUpdate(channel_update) => {
-                            // Verify signature when the announcement exists.
-                            // When the announcement hasn't arrived yet, still allow
-                            // the update through — the update originates from a
-                            // payment onion error and dropping it would break routing
-                            // (the update will reach us through normal gossip when
-                            // the announcement is received for proper verification).
-                            let store = state.store.get_store();
-                            if store
-                                .get_latest_channel_announcement(
-                                    &channel_update.channel_outpoint,
-                                )
-                                .is_none()
+                let store = state.store.get_store();
+                let mut batch_announcements: HashMap<OutPoint, ChannelAnnouncement> =
+                    HashMap::new();
+                let mut validated_messages: Vec<BroadcastMessageWithTimestamp> =
+                    Vec::with_capacity(messages.len());
+                for msg in messages {
+                    let valid = match &msg {
+                        BroadcastMessageWithTimestamp::ChannelAnnouncement(
+                            _,
+                            channel_announcement,
+                        ) => {
+                            if let Err((encoded_len, max_len)) = check_broadcast_message_size(
+                                &BroadcastMessage::ChannelAnnouncement(
+                                    channel_announcement.clone(),
+                                ),
+                            ) {
+                                warn!(
+                                    encoded_len,
+                                    max_len,
+                                    "Rejected oversized ChannelAnnouncement from TryBroadcastMessages"
+                                );
+                                false
+                            } else if channel_announcement.chain_hash != get_chain_hash() {
+                                warn!(
+                                    "Rejected ChannelAnnouncement with wrong chain_hash from TryBroadcastMessages: {:?}",
+                                    channel_announcement.channel_outpoint
+                                );
+                                false
+                            } else if let Err(e) =
+                                verify_channel_announcement_signatures(channel_announcement)
                             {
+                                warn!(
+                                    "Rejected ChannelAnnouncement with invalid signatures from TryBroadcastMessages: {:?}",
+                                    e
+                                );
+                                false
+                            } else {
+                                batch_announcements.insert(
+                                    channel_announcement.channel_outpoint.clone(),
+                                    channel_announcement.clone(),
+                                );
+                                true
+                            }
+                        }
+                        BroadcastMessageWithTimestamp::ChannelUpdate(channel_update) => {
+                            if store
+                                .get_latest_channel_announcement(&channel_update.channel_outpoint)
+                                .is_some()
+                            {
+                                match verify_channel_update(channel_update, store) {
+                                    Ok(_) => true,
+                                    Err(e) => {
+                                        debug!(
+                                            "Rejected unverified ChannelUpdate from TryBroadcastMessages: {:?}",
+                                            e
+                                        );
+                                        false
+                                    }
+                                }
+                            } else if let Some(announcement) =
+                                batch_announcements.get(&channel_update.channel_outpoint)
+                            {
+                                let max_ts = max_acceptable_gossip_message_timestamp();
+                                let pubkey = if channel_update.is_update_of_node_1() {
+                                    announcement.node1_id
+                                } else {
+                                    announcement.node2_id
+                                };
+                                let valid_batch_update = channel_update.chain_hash
+                                    == get_chain_hash()
+                                    && channel_update.timestamp <= max_ts
+                                    && channel_update.tlc_fee_proportional_millionths
+                                        <= u64::MAX as u128
+                                    && channel_update.signature.as_ref().is_some_and(|sig| {
+                                        sig.verify(&pubkey, &channel_update.message_to_sign())
+                                    });
+                                if !valid_batch_update {
+                                    debug!(
+                                        "Rejected unverified paired ChannelUpdate from TryBroadcastMessages: {:?}",
+                                        channel_update.channel_outpoint
+                                    );
+                                }
+                                valid_batch_update
+                            } else {
                                 debug!(
-                                    "Allowing ChannelUpdate from TryBroadcastMessages without announcement (deferred verification): {:?}",
+                                    "Rejected ChannelUpdate without known ChannelAnnouncement from TryBroadcastMessages: {:?}",
                                     channel_update.channel_outpoint
                                 );
-                                return true;
-                            }
-                            match verify_channel_update(channel_update, store) {
-                                Ok(_) => true,
-                                Err(e) => {
-                                    debug!(
-                                        "Rejected unverified ChannelUpdate from TryBroadcastMessages: {:?}",
-                                        e
-                                    );
-                                    false
-                                }
+                                false
                             }
                         }
                         BroadcastMessageWithTimestamp::NodeAnnouncement(node_announcement) => {
@@ -4961,27 +5034,11 @@ where
                                 true
                             }
                         }
-                        BroadcastMessageWithTimestamp::ChannelAnnouncement(
-                            _,
-                            channel_announcement,
-                        ) => {
-                            if let Err((encoded_len, max_len)) = check_broadcast_message_size(
-                                &BroadcastMessage::ChannelAnnouncement(
-                                    channel_announcement.clone(),
-                                ),
-                            ) {
-                                warn!(
-                                    encoded_len,
-                                    max_len,
-                                    "Rejected oversized ChannelAnnouncement from TryBroadcastMessages"
-                                );
-                                false
-                            } else {
-                                true
-                            }
-                        }
-                    })
-                    .collect();
+                    };
+                    if valid {
+                        validated_messages.push(msg);
+                    }
+                }
                 if !validated_messages.is_empty() {
                     state
                         .store

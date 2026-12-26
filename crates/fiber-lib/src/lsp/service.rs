@@ -1062,12 +1062,9 @@ impl Actor for LspService {
                 // delivery; ResumeDelivery fails the upstream TLC if it is still buffered.
                 if let Some(delivery) = state
                     .delivery_manager
-                    .get_active_by_payment_hash(&payment_hash)?
+                    .get_active_by_tenant_and_payment_hash(&tenant_id, &payment_hash)?
                 {
-                    if delivery.tenant_id == tenant_id {
-                        let _ =
-                            myself.send_message(LspServiceMessage::ResumeDelivery(delivery.key()));
-                    }
+                    let _ = myself.send_message(LspServiceMessage::ResumeDelivery(delivery.key()));
                 }
             }
             LspServiceMessage::GetPaymentDelivery(payment_hash, reply) => {

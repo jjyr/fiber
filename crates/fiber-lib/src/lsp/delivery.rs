@@ -353,6 +353,36 @@ impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
             .list_lsp_payment_deliveries_by_payment_hash(payment_hash)
     }
 
+    pub fn list_by_tenant_and_payment_hash(
+        &self,
+        tenant_id: &TenantId,
+        payment_hash: &Hash256,
+    ) -> Result<Vec<LspPaymentDelivery>, String> {
+        Ok(self
+            .list_by_payment_hash(payment_hash)?
+            .into_iter()
+            .filter(|delivery| &delivery.tenant_id == tenant_id)
+            .collect())
+    }
+
+    pub fn get_active_by_tenant_and_payment_hash(
+        &self,
+        tenant_id: &TenantId,
+        payment_hash: &Hash256,
+    ) -> Result<Option<LspPaymentDelivery>, String> {
+        let mut active = self
+            .list_by_tenant_and_payment_hash(tenant_id, payment_hash)?
+            .into_iter()
+            .filter(|delivery| !delivery.status.is_final());
+        let delivery = active.next();
+        if active.next().is_some() {
+            return Err(format!(
+                "multiple active hosted payment deliveries found for tenant {tenant_id} payment {payment_hash}"
+            ));
+        }
+        Ok(delivery)
+    }
+
     pub fn get_active_by_payment_hash(
         &self,
         payment_hash: &Hash256,
@@ -518,7 +548,9 @@ impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
         if let Some(existing) = self.existing_request(tenant, &request)? {
             return Ok(existing);
         }
-        if let Some(existing) = self.get_active_by_payment_hash(&request.payment_hash)? {
+        if let Some(existing) =
+            self.get_active_by_tenant_and_payment_hash(&tenant.tenant_id, &request.payment_hash)?
+        {
             return Err(format!(
                 "hosted payment {} already has active execution {:?}; multiple active incoming TLCs per payment hash are not supported",
                 request.payment_hash,
@@ -526,7 +558,7 @@ impl<S: LspPaymentDeliveryStore> LspPaymentDeliveryManager<S> {
             ));
         }
         if self
-            .list_by_payment_hash(&request.payment_hash)?
+            .list_by_tenant_and_payment_hash(&tenant.tenant_id, &request.payment_hash)?
             .iter()
             .any(|delivery| delivery.status == LspPaymentDeliveryStatus::Succeeded)
         {
