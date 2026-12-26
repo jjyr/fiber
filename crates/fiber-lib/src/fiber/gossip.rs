@@ -2586,12 +2586,18 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                                 );
                             all_messages.extend(messages_with_dependencies);
                             if !all_messages.is_empty() {
-                                myself
-                                    .send_message(ExtendedGossipMessageStoreMessage::SaveMessages(
+                                if let Err(err) = myself.send_message(
+                                    ExtendedGossipMessageStoreMessage::SaveMessages(
                                         peer,
                                         all_messages,
-                                    ))
-                                    .expect("actor alive");
+                                    ),
+                                ) {
+                                    debug!(
+                                        "ExtendedGossipMessageStore stopped before SaveMessages: {:?}",
+                                        err
+                                    );
+                                    return;
+                                }
                             }
                         }
                         Ok(Err(e)) => {
@@ -2606,15 +2612,18 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         }
                     };
                 }
-                myself
-                    .send_message(ExtendedGossipMessageStoreMessage::QueryTaskDone(
-                        QueryResult {
-                            n_queries,
-                            peer,
-                            is_success,
-                        },
-                    ))
-                    .expect("actor alive")
+                if let Err(err) = myself.send_message(
+                    ExtendedGossipMessageStoreMessage::QueryTaskDone(QueryResult {
+                        n_queries,
+                        peer,
+                        is_success,
+                    }),
+                ) {
+                    debug!(
+                        "ExtendedGossipMessageStore stopped before QueryTaskDone: {:?}",
+                        err
+                    );
+                }
             });
         }
     }
