@@ -3127,7 +3127,18 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
         }
         get_existing_broadcast_message(message, &self.store)
             .map(BroadcastMessage::from)
-            .is_some_and(|existing| &existing == message)
+            .is_some_and(|existing| {
+                &existing == message
+                    || matches!(
+                        (&existing, message),
+                        (
+                            BroadcastMessage::ChannelUpdate(existing_cu),
+                            BroadcastMessage::ChannelUpdate(incoming_cu)
+                        ) if existing_cu.is_update_of_node_1()
+                            == incoming_cu.is_update_of_node_1()
+                            && existing_cu.timestamp >= incoming_cu.timestamp
+                    )
+            })
     }
 
     fn allow_inbound_remote_broadcast_message(
@@ -3376,17 +3387,10 @@ impl<
                     }
                     match state.allow_inbound_remote_broadcast_message(&peer, &message, now_ms) {
                         ChannelUpdateLimitDecision::Allowed => {}
-                        ChannelUpdateLimitDecision::PeerRateLimited => {
-                            state
-                                .gossip_actor
-                                .send_message(GossipActorMessage::MaliciousPeerFound {
-                                    peer,
-                                    violation: GossipViolation::PolicyRejectedMessage,
-                                })
-                                .expect("gossip actor alive");
-                            continue;
-                        }
-                        ChannelUpdateLimitDecision::GlobalCapacityExceeded => {
+                        ChannelUpdateLimitDecision::PeerRateLimited
+                        | ChannelUpdateLimitDecision::GlobalCapacityExceeded => {
+                            // Soft per-channel rate limiting drops excess updates without
+                            // penalizing/banning honest peers that flap or re-sync after restart.
                             continue;
                         }
                     }
