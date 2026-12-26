@@ -871,6 +871,13 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
             INVOICE_PREIMAGE_PREFIX => {
                 check_deserialization::<()>(&value, "INVOICE_PREIMAGE_PREFIX", &mut errors);
             }
+            INVOICE_FULFILLED_SHARD_PREFIX => {
+                check_deserialization::<(u128, Option<u128>)>(
+                    &value,
+                    "INVOICE_FULFILLED_SHARD_PREFIX",
+                    &mut errors,
+                );
+            }
             PUBKEY_CHANNEL_ID_PREFIX | PAYMENT_HASH_CHANNEL_ID_PREFIX => {}
             CHANNEL_PAYMENT_HASHES_PREFIX => {
                 check_deserialization::<Vec<Hash256>>(
@@ -2205,6 +2212,48 @@ impl InvoiceStore for Store {
     fn has_invoice_preimage(&self, id: &Hash256) -> bool {
         let key = [&[INVOICE_PREIMAGE_PREFIX], id.as_ref()].concat();
         self.get(key).is_some()
+    }
+
+    fn record_invoice_fulfilled_shard(
+        &self,
+        payment_hash: &Hash256,
+        channel_id: &Hash256,
+        tlc_id: u64,
+        amount: u128,
+        total_amount: Option<u128>,
+    ) {
+        let key = [
+            &[INVOICE_FULFILLED_SHARD_PREFIX][..],
+            payment_hash.as_ref(),
+            channel_id.as_ref(),
+            &tlc_id.to_be_bytes(),
+        ]
+        .concat();
+        let val = serialize_to_vec(&(amount, total_amount), "InvoiceFulfilledShard");
+        let mut batch = self.batch();
+        batch.put(key, val);
+        batch.commit();
+    }
+
+    fn get_invoice_fulfilled_shards(
+        &self,
+        payment_hash: &Hash256,
+    ) -> Option<Vec<crate::invoice::FulfilledInvoiceShard>> {
+        let prefix = [&[INVOICE_FULFILLED_SHARD_PREFIX][..], payment_hash.as_ref()].concat();
+        let shards = self
+            .prefix_iterator(prefix)
+            .filter_map(|(key, value)| {
+                if key.len() != 1 + 32 + 32 + 8 {
+                    return None;
+                }
+                let channel_id = Hash256::from(<[u8; 32]>::try_from(&key[33..65]).ok()?);
+                let tlc_id = u64::from_be_bytes(<[u8; 8]>::try_from(&key[65..73]).ok()?);
+                let (amount, total_amount): (u128, Option<u128>) =
+                    deserialize_from(value.as_ref(), "InvoiceFulfilledShard");
+                Some(((channel_id, tlc_id), amount, total_amount))
+            })
+            .collect();
+        Some(shards)
     }
 }
 

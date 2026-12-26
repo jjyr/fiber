@@ -1996,12 +1996,15 @@ where
 
         if !session.is_dry_run() {
             if *persist_session_with_attempt {
-                // Bug #39 defense in depth: never overwrite a terminal `Failed` session written
-                // concurrently (e.g. by buffered-trampoline expiry/cancellation) before dispatch.
-                if self
-                    .store
-                    .get_persisted_payment_status(session.session_key())
-                    == Some(PaymentStatus::Failed)
+                // Bug #39 defense in depth: never overwrite a terminal `Failed` trampoline
+                // session written concurrently (e.g. by buffered-trampoline expiry/cancellation)
+                // before dispatch, while still allowing explicit retries of a previously failed
+                // ordinary payment hash.
+                if session.request.trampoline_context.is_some()
+                    && self
+                        .store
+                        .get_persisted_payment_status(session.session_key())
+                        == Some(PaymentStatus::Failed)
                 {
                     return Err(Error::SendPaymentError(
                         "Payment session already failed before dispatch".to_string(),

@@ -472,6 +472,24 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                         return Ok(());
                     }
                 };
+                // Bug #56: check for an already-persisted authoritative order synchronously before
+                // inserting into `active_send_btc_creation_workers` so a conflicting/duplicate RPC
+                // cannot divert and discard live Fiber `InvoiceChanged` events while a doomed
+                // creation worker runs.
+                match state.get_order_or_none(&payment_hash) {
+                    Ok(Some(order)) => {
+                        let reply = state
+                            .ensure_send_btc_request_matches_order(&send_btc.btc_pay_req, &order)
+                            .map(|()| order);
+                        let _ = port.send(reply);
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = port.send(Err(err));
+                        return Ok(());
+                    }
+                }
                 if state
                     .active_send_btc_creation_workers
                     .contains(&payment_hash)
@@ -576,6 +594,25 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                             state
                                 .deferred_send_btc_invoice_statuses
                                 .remove(&payment_hash);
+                        }
+                    } else if state.get_order_or_none(&payment_hash)?.is_some() {
+                        // Bug #56 defense in depth: if an authoritative order already exists,
+                        // reconcile any Fiber invoice events deferred while the worker ran
+                        // instead of silently discarding them.
+                        match state.reconcile_deferred_send_btc_invoice_status(payment_hash) {
+                            Ok((order, true)) => {
+                                state.schedule_job_on_entering(&order);
+                                let actions = ActionDispatcher::on_entering(&order);
+                                append_actions(myself.clone(), order.payment_hash, actions)?;
+                            }
+                            Ok((_, false)) => {}
+                            Err(reconcile_err) => {
+                                tracing::warn!(
+                                    "Failed to reconcile deferred send_btc invoice status for {:x}: {}",
+                                    payment_hash,
+                                    reconcile_err
+                                );
+                            }
                         }
                     } else {
                         state

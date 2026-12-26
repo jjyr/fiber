@@ -1,4 +1,4 @@
-use crate::invoice::CkbInvoice;
+use crate::invoice::{CkbInvoice, FulfilledInvoiceShard};
 use fiber_types::TlcInfo;
 use tracing::debug;
 
@@ -46,4 +46,31 @@ where
         total_tlc_amount, total_amount
     );
     total_tlc_amount >= total_amount
+}
+
+/// Check if an invoice is fulfilled by a deduplicated set of durably recorded fulfilled shards
+/// `((channel_id, tlc_id), amount, total_amount)` spanning off-chain and on-chain completions.
+pub fn is_invoice_fulfilled_by_shards(
+    invoice: &CkbInvoice,
+    shards: &[FulfilledInvoiceShard],
+) -> bool {
+    let Some((_, first_amount, first_total)) = shards.first().copied() else {
+        return false;
+    };
+    if invoice.allow_mpp() && shards.len() > 1 && !shards.windows(2).all(|w| w[0].2 == w[1].2) {
+        return false;
+    }
+    let declared_total_amount = first_total.unwrap_or(first_amount);
+    if declared_total_amount < invoice.amount.unwrap_or_default() {
+        return false;
+    }
+    let required_amount = invoice.amount.unwrap_or(declared_total_amount);
+    let mut total_received: u128 = 0;
+    for &(_, amount, _) in shards {
+        let Some(sum) = total_received.checked_add(amount) else {
+            return false;
+        };
+        total_received = sum;
+    }
+    total_received >= required_amount
 }

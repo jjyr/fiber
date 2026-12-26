@@ -500,13 +500,22 @@ where
             && fulfilled_received_tlcs.len() > 1
             && !fulfilled_received_tlcs
                 .windows(2)
-                .all(|w| w[0].total_amount == w[1].total_amount)
+                .all(|w| w[0].1.total_amount == w[1].1.total_amount)
         {
             tracing::error!(
                 "On-chain fulfilled TLCs have inconsistent total_amount for payment hash {}",
                 self.payment_hash
             );
             return false;
+        }
+        for (channel_id, tlc) in &fulfilled_received_tlcs {
+            self.store.record_invoice_fulfilled_shard(
+                &self.payment_hash,
+                channel_id,
+                tlc.id(),
+                tlc.amount,
+                tlc.total_amount,
+            );
         }
 
         let all_mpp_shards_settled_after_received = invoice.allow_mpp()
@@ -546,8 +555,18 @@ where
                                     || t.applied_flags.contains(AppliedFlags::REMOVE)))
                     })
                 });
-        if is_invoice_fulfilled(&invoice, fulfilled_received_tlcs.iter())
-            || all_mpp_shards_settled_after_received
+        // Bug #53: require that the deduplicated fulfilled shards across off-chain + on-chain
+        // actually meet the invoice amount; never infer full MPP payment from the absence of
+        // remaining live TLCs when a sibling shard failed or timed out on-chain.
+        let mpp_recorded_satisfied = all_mpp_shards_settled_after_received
+            && self
+                .store
+                .get_invoice_fulfilled_shards(&self.payment_hash)
+                .is_none_or(|shards| {
+                    crate::utils::payment::is_invoice_fulfilled_by_shards(&invoice, &shards)
+                });
+        if is_invoice_fulfilled(&invoice, fulfilled_received_tlcs.iter().map(|(_, t)| t))
+            || mpp_recorded_satisfied
         {
             self.store
                 .update_invoice_status(&self.payment_hash, CkbInvoiceStatus::Paid)
@@ -562,7 +581,7 @@ where
 fn collect_onchain_fulfilled_received_tlcs(
     store: &impl ChannelActorStateStore,
     payment_hash: Hash256,
-) -> Vec<TlcInfo> {
+) -> Vec<(Hash256, TlcInfo)> {
     store
         .get_channel_states(None)
         .into_iter()
@@ -594,7 +613,7 @@ fn collect_onchain_fulfilled_received_tlcs(
             let confirmed_excluded = tlc.applied_flags.contains(AppliedFlags::REMOVE)
                 && Hash256::from(tlc.hash_algorithm.hash(fulfill.payment_preimage))
                     == tlc.payment_hash;
-            (confirmed_onchain || confirmed_excluded).then_some(tlc)
+            (confirmed_onchain || confirmed_excluded).then_some((channel_id, tlc))
         })
         .collect()
 }

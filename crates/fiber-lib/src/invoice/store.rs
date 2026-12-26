@@ -4,6 +4,9 @@ use super::{CkbInvoiceStatus, InvoiceError};
 use crate::invoice::CkbInvoice;
 use fiber_types::Hash256;
 
+/// One durably recorded fulfilled MPP shard: `((channel_id, tlc_id), amount, total_amount)`.
+pub type FulfilledInvoiceShard = ((Hash256, u64), u128, Option<u128>);
+
 pub trait InvoiceStore {
     fn get_invoice(&self, id: &Hash256) -> Option<CkbInvoice>;
     /// Read at most `limit` invoices and their stored statuses in ascending
@@ -29,6 +32,28 @@ pub trait InvoiceStore {
     fn has_invoice_preimage(&self, id: &Hash256) -> bool {
         let _ = id;
         false
+    }
+
+    /// Durably record one fulfilled received TLC shard `(amount, total_amount)` for an invoice
+    /// so MPP settlement can verify the actual cumulative received amount across mixed
+    /// off-chain/on-chain completions and never mark a partially-failed MPP invoice as `Paid`.
+    fn record_invoice_fulfilled_shard(
+        &self,
+        _payment_hash: &Hash256,
+        _channel_id: &Hash256,
+        _tlc_id: u64,
+        _amount: u128,
+        _total_amount: Option<u128>,
+    ) {
+    }
+
+    /// Return all durably recorded fulfilled shards for `payment_hash` when supported by the
+    /// store (`None` for lightweight mock stores that do not persist shard ledgers).
+    fn get_invoice_fulfilled_shards(
+        &self,
+        _payment_hash: &Hash256,
+    ) -> Option<Vec<FulfilledInvoiceShard>> {
+        None
     }
 }
 

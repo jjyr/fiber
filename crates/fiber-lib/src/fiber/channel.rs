@@ -2285,6 +2285,13 @@ where
         if matches!(remove_reason, RemoveTlcReason::RemoveTlcFulfill(_)) {
             if tlc_info.is_received() && tlc_info.forwarding_tlc.is_none() && !was_waiting_forward {
                 if let Some(invoice) = self.store.get_invoice(&tlc_info.payment_hash) {
+                    self.store.record_invoice_fulfilled_shard(
+                        &tlc_info.payment_hash,
+                        &state.id,
+                        tlc_info.id(),
+                        tlc_info.amount,
+                        tlc_info.total_amount,
+                    );
                     let is_live_or_awaiting_settlement = |st: &ChannelState| {
                         !st.is_closed()
                             || matches!(
@@ -2332,7 +2339,19 @@ where
                                                 is_live_or_awaiting_settlement(&ch.state)
                                             })
                                 }));
-                    if !has_remaining_live_mpp_shards {
+                    // Bug #53: for MPP invoices, require that the durably recorded fulfilled
+                    // shard sum actually meets the invoice amount before transitioning to `Paid`,
+                    // so a timed-out/failed sibling shard can never cause merchant underpayment.
+                    let mpp_amount_satisfied = !invoice.allow_mpp()
+                        || self
+                            .store
+                            .get_invoice_fulfilled_shards(&tlc_info.payment_hash)
+                            .is_none_or(|shards| {
+                                crate::utils::payment::is_invoice_fulfilled_by_shards(
+                                    &invoice, &shards,
+                                )
+                            });
+                    if !has_remaining_live_mpp_shards && mpp_amount_satisfied {
                         self.store
                             .update_invoice_status(&tlc_info.payment_hash, CkbInvoiceStatus::Paid)
                             .expect("update invoice status failed");
@@ -2450,35 +2469,53 @@ where
         command: RemoveTlcCommand,
     ) -> ProcessingChannelResult {
         let saved_state = state.clone();
-        self.remove_tlc_update(state, command)?;
+        let side_effect = self.remove_tlc_update(state, command)?;
         if matches!(state.state, ChannelState::ShuttingDown(flags) if flags.contains(ShuttingDownFlags::WAITING_COMMITMENT_CONFIRMATION))
         {
-            // The published close transaction precludes a new CS; notify after the next save.
+            // The published close transaction precludes a new CS; commit durable side effects now.
+            self.commit_remove_tlc_side_effects(&state.id, side_effect);
             return Ok(());
         }
         if let Err(err) = self.handle_commitment_signed_command(myself, state).await {
             *state = saved_state;
             return Err(err);
         }
+        self.commit_remove_tlc_side_effects(&state.id, side_effect);
         Ok(())
+    }
+
+    fn commit_remove_tlc_side_effects(
+        &self,
+        channel_id: &Hash256,
+        (payment_hash, preimage, tlc_id): (Hash256, Option<Hash256>, u64),
+    ) {
+        if let Some(payment_preimage) = preimage {
+            self.store_preimage(payment_hash, payment_preimage);
+        }
+        self.store
+            .remove_payment_hold_tlc(&payment_hash, channel_id, tlc_id);
     }
 
     fn remove_tlc_update(
         &self,
         state: &mut ChannelActorState,
         command: RemoveTlcCommand,
-    ) -> ProcessingChannelResult {
+    ) -> ProcessingChannelResult<(Hash256, Option<Hash256>, u64)> {
         state.check_for_tlc_update(TlcUpdateAction::RemoveTlcCommand)?;
         state.check_remove_tlc_with_reason(TLCId::Received(command.id), &command.reason)?;
         let reason = command.reason;
         let payment_hash = state
             .tlc_state
             .set_received_tlc_removed(command.id, reason.clone());
-        if let RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill { payment_preimage }) = &reason {
-            self.store_preimage(payment_hash, *payment_preimage);
-        }
-        self.store
-            .remove_payment_hold_tlc(&payment_hash, &state.id, command.id);
+        // Bug #55: defer durable `store_preimage` and `remove_payment_hold_tlc` side effects
+        // until `handle_commitment_signed_command` succeeds so a CS rollback never orphans a
+        // hold TLC row or leaks a preimage before removal is committed.
+        let preimage = match &reason {
+            RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill { payment_preimage }) => {
+                Some(*payment_preimage)
+            }
+            RemoveTlcReason::RemoveTlcFail(_) => None,
+        };
 
         let remove_tlc = RemoveTlc {
             channel_id: state.get_id(),
@@ -2487,7 +2524,7 @@ where
         };
 
         state.record_pending_replay_update(TlcReplayUpdate::Remove(remove_tlc));
-        Ok(())
+        Ok((payment_hash, preimage, command.id))
     }
 
     pub async fn handle_shutdown_command(
@@ -12786,6 +12823,22 @@ where
             }
             return Ok(());
         }
+        if state
+            .session
+            .closing
+            .as_ref()
+            .is_some_and(|c| c.transaction.is_none())
+        {
+            // Bug #54 defense in depth: if shutdown + final TLC removal completed before
+            // `progress_close_v2` ran (e.g., via external-signer resume or queued peer frames),
+            // build the closing transaction before validating the peer's `ClosingSignedV2`.
+            self.progress_close_v2(state).await?;
+        }
+        let close = state
+            .session
+            .closing
+            .as_ref()
+            .ok_or_else(|| invalid("V2 closing without shutdown"))?;
         let tx = close
             .transaction
             .as_ref()
@@ -13755,6 +13808,7 @@ where
         let mut changed = false;
         let mut add_results = Vec::new();
         let mut popped_removes = Vec::new();
+        let mut remove_side_effects = Vec::new();
         while !state.is_waiting_tlc_ack() && !state.reestablishing {
             let Some(operation) = state.retryable_tlc_operations.pop_front() else {
                 break;
@@ -13773,9 +13827,10 @@ where
                             reason: reason.clone(),
                         },
                     );
-                    if remove_res.is_ok() {
+                    if let Ok(side_effect) = remove_res {
                         changed = true;
                         popped_removes.push(RetryableTlcOperation::RemoveTlc(tlc_id, reason));
+                        remove_side_effects.push(side_effect);
                     }
                 }
             }
@@ -13794,6 +13849,10 @@ where
                     if result.is_ok() {
                         *result = Err(error.clone());
                     }
+                }
+            } else {
+                for side_effect in remove_side_effects {
+                    self.commit_remove_tlc_side_effects(&state.id, side_effect);
                 }
             }
         }
@@ -14192,6 +14251,11 @@ where
                 break;
             };
             Box::pin(self.handle_peer_message(myself, state, message)).await?;
+            // Bug #54: advance cooperative close between drained messages (e.g. ShutdownV2 or
+            // RevokeAndAckV2 followed by ClosingSignedV2) before popping ClosingSignedV2.
+            if !state.signing_context.is_awaiting_signature() {
+                self.progress_close_v2(state).await?;
+            }
         }
         Ok(())
     }
@@ -14418,6 +14482,11 @@ where
         };
         self.resume_external_v2(myself, state, request.transition())
             .await?;
+        // Bug #54: if resuming an external signature completed the final TLC removal during
+        // Shutdown, build the closing transaction before draining queued `ClosingSignedV2`.
+        if !state.signing_context.is_awaiting_signature() {
+            self.progress_close_v2(state).await?;
+        }
         self.checkpoint_external_wait(state);
         self.drain_pending_messages(myself, state).await?;
         if !state.signing_context.is_awaiting_signature()

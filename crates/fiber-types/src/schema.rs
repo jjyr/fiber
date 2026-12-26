@@ -9,6 +9,7 @@
 //! | 33           | Payment_hash         | CkbInvoice Preimage         |
 //! | 34           | Payment_hash         | CkbInvoice Status           |
 //! | 35           | Payment_hash         | Invoice-created preimage marker |
+//! | 36           | Payment_hash | ChId | TlcId | (u128, Option<u128>) fulfilled MPP shard |
 //! | 49           | Hash256              | SettlementData               |
 //! | 64           | Pubkey | Hash256     | ChannelState                |
 //! | 65           | OutPoint             | ChannelId                   |
@@ -35,6 +36,9 @@ pub const CKB_INVOICE_PREFIX: u8 = 32;
 pub const PREIMAGE_PREFIX: u8 = 33;
 pub const CKB_INVOICE_STATUS_PREFIX: u8 = 34;
 pub const INVOICE_PREIMAGE_PREFIX: u8 = 35;
+/// Durably recorded fulfilled MPP shard `(amount, total_amount)` keyed by
+/// `[PREFIX, payment_hash, channel_id, tlc_id_be]`.
+pub const INVOICE_FULFILLED_SHARD_PREFIX: u8 = 36;
 pub const CHANNEL_SHUTDOWN_SETTLEMENT_PREFIX: u8 = 49;
 pub const PUBKEY_CHANNEL_ID_PREFIX: u8 = 64;
 pub const CHANNEL_OUTPOINT_CHANNEL_ID_PREFIX: u8 = 65;
