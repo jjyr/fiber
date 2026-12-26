@@ -1992,6 +1992,13 @@ pub(crate) enum ActiveSyncSaveMessagesResult {
 }
 
 const MAX_VERIFIED_SPENT_CHANNEL_OUTPOINTS: usize = 4096;
+/// Bound deferred (uncommitted / unknown on-chain) `ChannelAnnouncement` retries so an
+/// unauthenticated peer cannot permanently fill the global pending gossip backlog or amplify
+/// per-tick CKB RPC lookups.
+const MAX_DEFERRED_CA_PER_PEER: usize = 64;
+const MAX_DEFERRED_CA_TOTAL: usize = 512;
+const MIN_DEFERRED_CA_RETRIES: u32 = 3;
+const DEFERRED_CA_TTL_MS: u64 = 60_000;
 
 #[derive(Default)]
 struct VerifiedSpentOutpoints {
@@ -2053,6 +2060,10 @@ pub struct ExtendedGossipMessageStoreState<S, C> {
     // (StaleChannelAnnouncement), so dependent ChannelUpdates are also discarded
     // as stale and advance active-sync cursors without penalizing the peer.
     verified_spent_channel_outpoints: VerifiedSpentOutpoints,
+    // Tracks `(first_seen_ms, retry_count)` for `ChannelAnnouncement`s whose on-chain
+    // lookup returned `DeferredChannelAnnouncementVerification` so bogus/unknown outpoints
+    // expire cleanly instead of wedging the global pending backlog.
+    deferred_channel_announcements: HashMap<OutPoint, (u64, u32)>,
     num_query_tasks_running: usize,
     in_flight_query_peers: HashSet<Pubkey>,
 }
@@ -2081,8 +2092,67 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             output_ports: Default::default(),
             messages_to_be_saved: Default::default(),
             verified_spent_channel_outpoints: Default::default(),
+            deferred_channel_announcements: Default::default(),
             num_query_tasks_running: 0,
             in_flight_query_peers: Default::default(),
+        }
+    }
+
+    fn evict_deferred_channel_announcements_for_peer(&mut self, peer: &Pubkey) {
+        if let Some(messages) = self.messages_to_be_saved.get_mut(peer) {
+            messages.retain(|msg| {
+                !matches!(
+                    msg,
+                    BroadcastMessage::ChannelAnnouncement(ca)
+                        if self.deferred_channel_announcements.contains_key(&ca.channel_outpoint)
+                )
+            });
+            if messages.is_empty() {
+                self.messages_to_be_saved.remove(peer);
+            }
+        }
+        self.prune_orphaned_deferred_channel_announcements();
+    }
+
+    fn prune_orphaned_deferred_channel_announcements(&mut self) {
+        if self.deferred_channel_announcements.is_empty() {
+            return;
+        }
+        let still_pending: HashSet<OutPoint> = self
+            .messages_to_be_saved
+            .values()
+            .flatten()
+            .filter_map(|msg| match msg {
+                BroadcastMessage::ChannelAnnouncement(ca) => Some(ca.channel_outpoint.clone()),
+                _ => None,
+            })
+            .collect();
+        self.deferred_channel_announcements
+            .retain(|outpoint, _| still_pending.contains(outpoint));
+    }
+
+    fn enforce_deferred_channel_announcement_cap(&mut self) {
+        while self.deferred_channel_announcements.len() > MAX_DEFERRED_CA_TOTAL {
+            let Some(oldest_outpoint) = self
+                .deferred_channel_announcements
+                .iter()
+                .min_by_key(|(_, (first_seen_ms, retries))| {
+                    (*first_seen_ms, std::cmp::Reverse(*retries))
+                })
+                .map(|(outpoint, _)| outpoint.clone())
+            else {
+                break;
+            };
+            self.deferred_channel_announcements.remove(&oldest_outpoint);
+            self.messages_to_be_saved.retain(|_, messages| {
+                messages.retain(|msg| {
+                    !matches!(
+                        msg,
+                        BroadcastMessage::ChannelAnnouncement(ca) if ca.channel_outpoint == oldest_outpoint
+                    )
+                });
+                !messages.is_empty()
+            });
         }
     }
 
@@ -2202,12 +2272,15 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
             });
         }
 
+        let now_ms = now_timestamp_as_millis_u64();
         while let Some((message, peers, result)) = tasks.next().await {
             match result {
                 Ok((verified_message, is_newly_applied)) => {
                     self.remove_pending_message(&message, &peers);
                     if let BroadcastMessage::ChannelAnnouncement(ca) = &message {
                         self.verified_spent_channel_outpoints
+                            .remove(&ca.channel_outpoint);
+                        self.deferred_channel_announcements
                             .remove(&ca.channel_outpoint);
                     }
                     if is_newly_applied {
@@ -2226,15 +2299,48 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                         _,
                     ),
                 ) => {
-                    trace!(
-                        "Deferring retry for message {:?} from peers {:?}: {:?}",
-                        message,
-                        peers,
-                        error
-                    );
+                    let should_evict = if let BroadcastMessage::ChannelAnnouncement(ca) = &message {
+                        let entry = self
+                            .deferred_channel_announcements
+                            .entry(ca.channel_outpoint.clone())
+                            .or_insert((now_ms, 0));
+                        entry.1 = entry.1.saturating_add(1);
+                        let expired = entry.1 >= MIN_DEFERRED_CA_RETRIES
+                            && now_ms.saturating_sub(entry.0) >= DEFERRED_CA_TTL_MS;
+                        if expired {
+                            self.deferred_channel_announcements
+                                .remove(&ca.channel_outpoint);
+                        }
+                        expired
+                    } else {
+                        false
+                    };
+                    if should_evict {
+                        self.remove_pending_message(&message, &peers);
+                        observe_rejected_broadcast_message(
+                            error.rejected_broadcast_metrics_reason(),
+                        );
+                        trace!(
+                            "Evicting expired deferred channel announcement {:?} from peers {:?}: {:?}",
+                            message,
+                            peers,
+                            error
+                        );
+                    } else {
+                        trace!(
+                            "Deferring retry for message {:?} from peers {:?}: {:?}",
+                            message,
+                            peers,
+                            error
+                        );
+                    }
                 }
                 Err(error) => {
                     self.remove_pending_message(&message, &peers);
+                    if let BroadcastMessage::ChannelAnnouncement(ca) = &message {
+                        self.deferred_channel_announcements
+                            .remove(&ca.channel_outpoint);
+                    }
                     if matches!(
                         error,
                         VerifyBroadcastMessageError::StaleChannelAnnouncement(_, _)
@@ -2267,13 +2373,18 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 }
             }
         }
+        self.enforce_deferred_channel_announcement_cap();
 
         // After concurrent verification, some CUs may now have their CAs
-        // available (just verified above). Re-check and process remaining.
+        // available (just verified above). Re-check and process remaining
+        // non-CA messages (CAs have no gossip dependencies, so re-querying
+        // deferred CAs in pass 2 would only double CKB RPC load).
         let mut recheck_complete = HashMap::<BroadcastMessage, Vec<Pubkey>>::new();
         for (peer, msgs) in &self.messages_to_be_saved {
             for msg in msgs {
-                if self.has_dependencies_available(msg) {
+                if !matches!(msg, BroadcastMessage::ChannelAnnouncement(_))
+                    && self.has_dependencies_available(msg)
+                {
                     recheck_complete.entry(msg.clone()).or_default().push(*peer);
                 }
             }
@@ -2584,6 +2695,34 @@ impl<S: GossipMessageStore + Clone, C: CkbChainClient + Clone>
                 "Dropping gossip message due to global pending backlog cap"
             );
             return Err(GossipMessageProcessingError::GlobalBacklogFull);
+        }
+
+        if matches!(message, BroadcastMessage::ChannelAnnouncement(_)) {
+            let peer_deferred_ca_count = self
+                .messages_to_be_saved
+                .get(peer)
+                .map(|messages| {
+                    messages
+                        .iter()
+                        .filter(|msg| {
+                            matches!(
+                                msg,
+                                BroadcastMessage::ChannelAnnouncement(ca)
+                                    if self.deferred_channel_announcements.contains_key(&ca.channel_outpoint)
+                            )
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            if peer_deferred_ca_count >= MAX_DEFERRED_CA_PER_PEER {
+                warn!(
+                    peer = format!("{peer:?}"),
+                    peer_deferred_ca_count,
+                    peer_limit = MAX_DEFERRED_CA_PER_PEER,
+                    "Dropping channel announcement due to per-peer deferred CA backlog cap"
+                );
+                return Err(GossipMessageProcessingError::IncompleteBacklogFull);
+            }
         }
 
         if !Self::message_requires_query(message) || self.has_dependencies_available(message) {
@@ -3454,6 +3593,10 @@ impl<
                 state.in_flight_query_peers.remove(&peer);
             }
 
+            ExtendedGossipMessageStoreMessage::PeerDisconnected(peer) => {
+                state.evict_deferred_channel_announcements_for_peer(&peer);
+            }
+
             ExtendedGossipMessageStoreMessage::Tick => {
                 trace!(
                     "Gossip store maintenance ticked: #subscriptions = {},  #messages_to_be_saved = {}",
@@ -3495,6 +3638,8 @@ pub(crate) enum ExtendedGossipMessageStoreMessage {
     // Save new broadcast messages to the store. The messages will be first saved to the memory,
     // then if all the dependencies are met, they are periodically saved to the store and sent to the subscribers.
     SaveMessages(Pubkey, Vec<BroadcastMessage>),
+    // Evict deferred (uncommitted/unknown) channel announcements owned by a disconnected peer.
+    PeerDisconnected(Pubkey),
     // Save messages received during active sync and reply with cursor advancement only after
     // the last message in the batch is validated or already known locally.
     SaveActiveSyncMessages(
@@ -4591,6 +4736,20 @@ fn verify_channel_update<S: GossipMessageStore>(
             channel_update.tlc_fee_proportional_millionths, &channel_update
         )));
     }
+    if let Some(existing) = store.get_latest_channel_update(
+        &channel_update.channel_outpoint,
+        channel_update.is_update_of_node_1(),
+    ) {
+        if existing.timestamp == channel_update.timestamp {
+            if existing == *channel_update {
+                return Ok(true);
+            }
+            return Err(VerifyBroadcastMessageError::InvalidParameter(format!(
+                "Channel update message already exists but mismatched: {:?}, existing: {:?}",
+                &channel_update, &existing
+            )));
+        }
+    }
     if let Some(BroadcastMessageWithTimestamp::ChannelUpdate(existing)) =
         store.get_broadcast_message_with_cursor(&channel_update.cursor())
     {
@@ -4900,6 +5059,10 @@ where
                 );
                 state.policy.remove_outbound_peer(&pubkey);
                 state.schedule_next_delayed_flush();
+                let _ = state
+                    .store
+                    .actor
+                    .send_message(ExtendedGossipMessageStoreMessage::PeerDisconnected(pubkey));
             }
             GossipActorMessage::QueryBroadcastMessagesTimeout(peer, request_id) => {
                 if let Some(pending) = state.query_reply_ports.remove(&(peer, request_id)) {

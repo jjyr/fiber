@@ -17,6 +17,7 @@
 //! | 67           | Hash256              | Vec<Payment_hash>           |
 //! | 96           | Cursor               | BroadcastMessage            |
 //! | 97           | BroadcastMessageID   | u64                         |
+//! | 98           | OutPoint | is_node1  | BroadcastMessage (ChannelUpdate) |
 //! | 192          | Hash256              | PaymentSession              |
 //! | 193          | OutPoint | Direction | TimedResult                 |
 //! | 194          | Hash256              | PaymentCustomRecords        |
@@ -50,6 +51,9 @@ pub const PAYMENT_HASH_CHANNEL_ID_PREFIX: u8 = 66;
 pub const CHANNEL_PAYMENT_HASHES_PREFIX: u8 = 67;
 pub const BROADCAST_MESSAGE_PREFIX: u8 = 96;
 pub const BROADCAST_MESSAGE_TIMESTAMP_PREFIX: u8 = 97;
+/// Per-direction latest `ChannelUpdate` keyed by `[PREFIX, outpoint, is_node1 as u8]`
+/// so same-millisecond updates from node1 and node2 never overwrite each other.
+pub const LATEST_CHANNEL_UPDATE_PREFIX: u8 = 98;
 pub const PAYMENT_SESSION_PREFIX: u8 = 192;
 pub const PAYMENT_HISTORY_TIMED_RESULT_PREFIX: u8 = 193;
 pub const PAYMENT_CUSTOM_RECORD_PREFIX: u8 = 194;

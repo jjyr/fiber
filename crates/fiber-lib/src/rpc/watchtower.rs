@@ -393,6 +393,14 @@ where
         if self.store.remove_watch_channel(node_id.clone(), channel_id) {
             signing_update.publish();
             self.refresh_lsp_tenant_pending_quota(&node_id);
+        } else if self
+            .store
+            .get_watch_channel(&node_id, &channel_id)
+            .is_some()
+        {
+            return Err(rpc_error(format!(
+                "refusing to remove watchtower for live channel {channel_id}"
+            )));
         }
         Ok(())
     }

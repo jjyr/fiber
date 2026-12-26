@@ -901,6 +901,13 @@ pub fn check_validate<P: AsRef<Path>>(path: P) -> Result<(), String> {
                 );
             }
             BROADCAST_MESSAGE_TIMESTAMP_PREFIX => {}
+            LATEST_CHANNEL_UPDATE_PREFIX => {
+                check_deserialization::<BroadcastMessage>(
+                    &value,
+                    "LATEST_CHANNEL_UPDATE_PREFIX",
+                    &mut errors,
+                );
+            }
             PAYMENT_SESSION_PREFIX if split_schema => {
                 check_deserialization::<PaymentSession>(
                     &value,
@@ -3064,17 +3071,20 @@ impl WatchtowerStore for Store {
     }
 
     fn remove_watch_channel(&self, node_id: NodeId, channel_id: Hash256) -> bool {
-        // Only allow removing watchtower monitoring for closed channels.
-        // Prevents accidental or malicious disabling of active channel protection.
+        // Only allow removing watchtower monitoring for closed local channels.
+        // Prevents accidental or malicious disabling of active local channel protection,
+        // without blocking hosted tenants whose channel_id matches a local LSP channel.
         // Skipped in test builds to allow e2e tests to simulate stopping the watchtower.
         #[cfg(not(test))]
-        if let Some(state) = self.get_channel_actor_state(&channel_id) {
-            if !state.is_closed() {
-                warn!(
-                    "Refusing to remove watchtower for live channel {} (state: {:?})",
-                    channel_id, state.state
-                );
-                return false;
+        if node_id == NodeId::local() {
+            if let Some(state) = self.get_channel_actor_state(&channel_id) {
+                if !state.is_closed() {
+                    warn!(
+                        "Refusing to remove watchtower for live channel {} (state: {:?})",
+                        channel_id, state.state
+                    );
+                    return false;
+                }
             }
         }
         let key = [
@@ -3643,6 +3653,39 @@ impl GossipMessageStore for Store {
         batch.commit();
     }
 
+    fn get_latest_channel_update(
+        &self,
+        outpoint: &OutPoint,
+        is_node1: bool,
+    ) -> Option<crate::fiber::types::ChannelUpdate> {
+        let timestamp = self.get_latest_channel_update_timestamp(outpoint, is_node1)?;
+        if let Some(v) = self.get(latest_channel_update_key(outpoint, is_node1)) {
+            if let BroadcastMessage::ChannelUpdate(channel_update) =
+                deserialize_from::<BroadcastMessage>(v.as_ref(), "BroadcastMessage")
+            {
+                if channel_update.is_update_of_node_1() == is_node1
+                    && channel_update.timestamp == timestamp
+                {
+                    return Some(channel_update);
+                }
+            }
+        }
+        // Fallback for pre-existing database rows written before `LATEST_CHANNEL_UPDATE_PREFIX`.
+        self.get_broadcast_message_with_cursor(&Cursor::new(
+            timestamp,
+            BroadcastMessageID::ChannelUpdate(outpoint.clone()),
+        ))
+        .and_then(|message| match message {
+            crate::fiber::types::BroadcastMessageWithTimestamp::ChannelUpdate(channel_update) => {
+                (channel_update.is_update_of_node_1() == is_node1).then_some(channel_update)
+            }
+            _ => panic!(
+                "get_latest_channel_update returned non-ChannelUpdate message from db: channel outpoint {:?}, is_node1 {:?}, message {:?}",
+                outpoint, is_node1, message
+            ),
+        })
+    }
+
     fn save_channel_update(&self, channel_update: crate::fiber::types::ChannelUpdate) {
         let mut batch = self.batch();
         let message_id = BroadcastMessageID::ChannelUpdate(channel_update.channel_outpoint.clone());
@@ -3687,10 +3730,22 @@ impl GossipMessageStore for Store {
             },
         );
 
+        // Save per-direction latest channel update so same-millisecond updates from node1 and
+        // node2 never overwrite each other's latest view.
+        let latest_key = latest_channel_update_key(
+            &channel_update.channel_outpoint,
+            channel_update.is_update_of_node_1(),
+        );
+        let broadcast_message = BroadcastMessage::ChannelUpdate(channel_update.clone());
+        batch.put(
+            latest_key,
+            serialize_to_vec(&broadcast_message, "BroadcastMessage"),
+        );
+
         // Save the channel update
         let kv = KeyValue::BroadcastMessage(
             Cursor::new(channel_update.timestamp, message_id),
-            BroadcastMessage::ChannelUpdate(channel_update),
+            broadcast_message,
         );
         batch.put(kv.key(), kv.value());
         batch.commit();
@@ -3758,6 +3813,8 @@ impl GossipMessageStore for Store {
         let key = get_channel_timestamps_key(outpoint);
         let mut batch = self.batch();
         batch.delete([&[BROADCAST_MESSAGE_TIMESTAMP_PREFIX], key.as_slice()].concat());
+        batch.delete(latest_channel_update_key(outpoint, true));
+        batch.delete(latest_channel_update_key(outpoint, false));
         batch.commit();
     }
 }
@@ -3952,6 +4009,15 @@ pub(crate) fn get_channel_timestamps_key(outpoint: &OutPoint) -> Vec<u8> {
     BroadcastMessageID::ChannelAnnouncement(outpoint.clone())
         .to_bytes()
         .to_vec()
+}
+
+fn latest_channel_update_key(outpoint: &OutPoint, is_node1: bool) -> Vec<u8> {
+    [
+        &[LATEST_CHANNEL_UPDATE_PREFIX][..],
+        outpoint.as_slice(),
+        &[u8::from(is_node1)],
+    ]
+    .concat()
 }
 
 fn update_channel_timestamp(

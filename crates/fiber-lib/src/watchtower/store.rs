@@ -190,6 +190,87 @@ pub trait WatchtowerStore {
         (node_active, global_active, node_retry_after_ms)
     }
 
+    /// When the global external-signing request cap is reached and a tenant with strictly fewer
+    /// active requests needs a slot, evict the oldest unsigned pending request from the tenant
+    /// holding the most active requests (strictly greater than `requesting_node_active + 1`).
+    /// Never evicts `signed_signatures`. Returns `true` if a slot was freed.
+    fn evict_fair_share_external_signing_request(
+        &self,
+        requesting_node: &NodeId,
+        requesting_node_active: usize,
+    ) -> bool {
+        let mut per_node_active: std::collections::HashMap<NodeId, usize> =
+            std::collections::HashMap::new();
+        let mut oldest_unsigned_per_node: std::collections::HashMap<
+            NodeId,
+            (u64, Hash256, Hash256),
+        > = std::collections::HashMap::new();
+        for (owner, channel) in self.get_watch_channels_with_nodes() {
+            if let WatchtowerSignerState::External(ext) =
+                self.get_watchtower_signer(&owner, &channel.channel_id)
+            {
+                let active = ext.pending_requests.len() + ext.signed_signatures.len();
+                if active == 0 {
+                    continue;
+                }
+                *per_node_active.entry(owner.clone()).or_default() += active;
+                if owner == *requesting_node {
+                    continue;
+                }
+                for (req_id, req) in &ext.pending_requests {
+                    let candidate = (req.created_at_ms, channel.channel_id, *req_id);
+                    oldest_unsigned_per_node
+                        .entry(owner.clone())
+                        .and_modify(|cur| {
+                            if candidate < *cur {
+                                *cur = candidate;
+                            }
+                        })
+                        .or_insert(candidate);
+                }
+            }
+        }
+        let victim = per_node_active
+            .into_iter()
+            .filter(|(owner, active)| {
+                owner != requesting_node && *active > requesting_node_active.saturating_add(1)
+            })
+            .filter_map(|(owner, active)| {
+                oldest_unsigned_per_node
+                    .get(&owner)
+                    .map(|&(created_at_ms, channel_id, req_id)| {
+                        (owner, active, created_at_ms, channel_id, req_id)
+                    })
+            })
+            .max_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| b.4.cmp(&a.4))
+            });
+
+        let Some((victim_node, _, _, victim_channel_id, victim_req_id)) = victim else {
+            return false;
+        };
+
+        self.update_watchtower_signer(&victim_node, &victim_channel_id, |state| {
+            if let WatchtowerSignerState::External(ext) = state {
+                if ext.pending_requests.remove(&victim_req_id).is_some() {
+                    if ext
+                        .last_applied
+                        .as_ref()
+                        .is_some_and(|a| a.request_id == victim_req_id)
+                    {
+                        ext.last_applied = None;
+                    }
+                    return Ok::<bool, std::convert::Infallible>(true);
+                }
+            }
+            Ok(false)
+        })
+        .unwrap_or(false)
+    }
+
     /// Get a watch preimage owned by the given node.
     fn get_watch_preimage(&self, node_id: &NodeId, payment_hash: &Hash256) -> Option<Hash256>;
 

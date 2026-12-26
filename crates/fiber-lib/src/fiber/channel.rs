@@ -13567,6 +13567,24 @@ where
         }
         state.last_was_revoke = false;
         state.resigning_outgoing_v2 = false;
+        // Persist preimages for any outgoing `RemoveTlc(Fulfill)` AFTER signing succeeds (so CS
+        // rollback never leaks a preimage, Bug #55) and BEFORE persisting channel state or sending
+        // `RemoveTlc` on the wire (so a crash after state save / wire send can never reveal a
+        // preimage to the peer without watchtower holding the preimage, seed 7104).
+        if let Some(outgoing) = state.session.outgoing.as_ref() {
+            for update in &outgoing.updates {
+                if let fiber_types::TlcReplayUpdate::Remove(remove) = update {
+                    if let RemoveTlcReason::RemoveTlcFulfill(RemoveTlcFulfill {
+                        payment_preimage,
+                    }) = &remove.reason
+                    {
+                        if let Some(tlc) = state.tlc_state.get(&TLCId::Received(remove.tlc_id)) {
+                            self.store_preimage(tlc.payment_hash, *payment_preimage);
+                        }
+                    }
+                }
+            }
+        }
         let replayed = std::mem::take(&mut state.replayed_tlc_updates_v2);
         self.store.insert_channel_actor_state(state.clone());
         // Publish only after IDs, contents and the exact signing intent are durable.

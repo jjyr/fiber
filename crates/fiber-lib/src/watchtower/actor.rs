@@ -3185,11 +3185,20 @@ fn build_settlement_tx<S: WatchtowerStore>(
             let channel_cap_reached =
                 channel_active >= MAX_PENDING_EXTERNAL_SIGNING_REQUESTS_PER_CHANNEL;
             let node_cap_reached = node_active >= MAX_PENDING_EXTERNAL_SIGNING_REQUESTS_PER_NODE;
-            let global_cap_reached = global_active >= MAX_PENDING_EXTERNAL_SIGNING_REQUESTS_GLOBAL;
+            let mut global_cap_reached =
+                global_active >= MAX_PENDING_EXTERNAL_SIGNING_REQUESTS_GLOBAL;
             let has_same_outpoint_pending = external
                 .pending_requests
                 .values()
                 .any(|req| request_spends_outpoint(&req.content, &commitment_outpoint));
+            if global_cap_reached
+                && !channel_cap_reached
+                && !node_cap_reached
+                && !has_same_outpoint_pending
+                && store.evict_fair_share_external_signing_request(self_node_id, node_active)
+            {
+                global_cap_reached = false;
+            }
             if (channel_cap_reached || node_cap_reached || global_cap_reached)
                 && !has_same_outpoint_pending
             {
@@ -3870,12 +3879,19 @@ fn build_signed_settlement_tx<S: WatchtowerStore>(
             content: awaiting,
         } => {
             let now_ms = crate::now_timestamp_as_millis_u64();
-            let (node_active, global_active, node_retry_after_ms) = if existing_request_id.is_none()
+            let (node_active, mut global_active, node_retry_after_ms) =
+                if existing_request_id.is_none() {
+                    store.watchtower_external_signing_stats(node_id)
+                } else {
+                    (0, 0, 0)
+                };
+            if existing_request_id.is_none()
+                && global_active >= MAX_PENDING_EXTERNAL_SIGNING_REQUESTS_GLOBAL
+                && node_active < MAX_PENDING_EXTERNAL_SIGNING_REQUESTS_PER_NODE
+                && store.evict_fair_share_external_signing_request(node_id, node_active)
             {
-                store.watchtower_external_signing_stats(node_id)
-            } else {
-                (0, 0, 0)
-            };
+                global_active = global_active.saturating_sub(1);
+            }
             let signing_scope = events.watchtower(node_id);
             let signing_update = signing_scope.prepare_update();
             let (applied, updated_state) = store.update_watchtower_signer(
