@@ -1331,6 +1331,8 @@ impl Driver {
             forwarding_tlc: None,
         };
         tenant_ch.tlc_state.add_received_tlc(tlc_info.clone());
+        tenant_ch.tlc_state.received_tlcs.next_tlc_id =
+            tenant_ch.tlc_state.received_tlcs.next_tlc_id.max(1);
         tlc_info.applied_flags.insert(AppliedFlags::REMOVE);
         tenant_ch.session.remove_effects.push((tlc_info, None));
         tenant_store.insert_channel_actor_state(tenant_ch);

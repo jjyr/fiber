@@ -229,6 +229,11 @@ impl Driver {
             forwarding_tlc: None,
         };
         comp_state.tlc_state.add_received_tlc(comp_tlc);
+        comp_state.tlc_state.received_tlcs.next_tlc_id = comp_state
+            .tlc_state
+            .received_tlcs
+            .next_tlc_id
+            .max(comp_tlc_id + 1);
         comp_state
             .retryable_tlc_operations
             .push_back(RetryableTlcOperation::RemoveTlc(
