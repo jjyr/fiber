@@ -9538,12 +9538,6 @@ impl ChannelActorState {
             ));
         }
 
-        if self.is_one_way && accept_channel.funding_amount > 0 {
-            return Err(ProcessingChannelError::InvalidParameter(format!(
-                "One-way channel acceptor cannot contribute funding amount {}",
-                accept_channel.funding_amount
-            )));
-        }
         match accept_channel.channel_announcement_nonce {
             Some(_) if self.is_public() => {}
             None if !self.is_public() => {}
