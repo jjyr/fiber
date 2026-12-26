@@ -788,18 +788,25 @@ impl<S: CchOrderStore + Send + Sync + Clone + 'static> Actor for CchActor<S> {
                     .get_cch_order_keys_iter()
                     .into_iter()
                     .filter_map(|payment_hash| state.store.get_cch_order(&payment_hash).ok())
-                    .filter(|order| {
-                        matches!(
-                            order.status,
-                            CchOrderStatus::IncomingAccepted | CchOrderStatus::OutgoingInFlight
-                        )
-                    })
+                    .filter(|order| !order.is_final())
                 {
-                    myself.send_message(CchMessage::ExecuteAction {
-                        payment_hash: order.payment_hash,
-                        action: CchOrderAction::TrackOutgoingPayment,
-                        retry_count: 0,
-                    })?;
+                    if matches!(
+                        order.status,
+                        CchOrderStatus::IncomingAccepted | CchOrderStatus::OutgoingInFlight
+                    ) {
+                        myself.send_message(CchMessage::ExecuteAction {
+                            payment_hash: order.payment_hash,
+                            action: CchOrderAction::TrackOutgoingPayment,
+                            retry_count: 0,
+                        })?;
+                    }
+                    if matches!(order.incoming_invoice, CchInvoice::Fiber(_)) {
+                        myself.send_message(CchMessage::ExecuteAction {
+                            payment_hash: order.payment_hash,
+                            action: CchOrderAction::TrackIncomingInvoice,
+                            retry_count: 0,
+                        })?;
+                    }
                 }
                 Ok(())
             }

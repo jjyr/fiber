@@ -2042,7 +2042,10 @@ where
         let preimage = if invoice.is_some() {
             self.store.get_preimage(&add_tlc.payment_hash)
         } else {
-            final_payment_preimage.or_else(|| self.store.get_preimage(&add_tlc.payment_hash))
+            // Never fall back to global preimage store for invoice-less final-hop TLCs:
+            // otherwise any peer can extract a relay/CCH/keysend preimage for 1 shannon and
+            // overwrite payment_custom_records.
+            final_payment_preimage
         };
         if let Some(preimage) = preimage {
             let filled_payment_hash: Hash256 = hash_algorithm.hash(preimage).into();
@@ -9119,13 +9122,15 @@ impl ChannelActorState {
         if crate::rpc::channel::validate_packed_script_hash_type(remote_close_script).is_err() {
             return false;
         }
+        let local_shutdown_script = self
+            .local_shutdown_info
+            .as_ref()
+            .map(|info| info.close_script.clone())
+            .unwrap_or_else(|| self.get_local_shutdown_script());
         let remote_shutdown_fee = match checked_calculate_shutdown_tx_fee(
             remote_fee_rate,
             &self.funding_udt_type_script,
-            (
-                remote_close_script.clone(),
-                self.get_local_shutdown_script(),
-            ),
+            (remote_close_script.clone(), local_shutdown_script),
         ) {
             Ok(fee) => fee,
             Err(_) => return false,
@@ -9533,6 +9538,23 @@ impl ChannelActorState {
             ));
         }
 
+        if self.is_one_way && accept_channel.funding_amount > 0 {
+            return Err(ProcessingChannelError::InvalidParameter(format!(
+                "One-way channel acceptor cannot contribute funding amount {}",
+                accept_channel.funding_amount
+            )));
+        }
+        match accept_channel.channel_announcement_nonce {
+            Some(_) if self.is_public() => {}
+            None if !self.is_public() => {}
+            _ => {
+                return Err(ProcessingChannelError::InvalidParameter(format!(
+                    "Must/Mustn't send announcement nonce if channel is public/private, nonce {:?}, channel is public: {}",
+                    &accept_channel.channel_announcement_nonce, self.is_public()
+                )));
+            }
+        }
+
         self.update_state(ChannelState::NegotiatingFunding(
             NegotiatingFundingFlags::INIT_SENT,
         ));
@@ -9557,18 +9579,9 @@ impl ChannelActorState {
             accept_channel.max_tlc_number_in_flight,
         );
 
-        match accept_channel.channel_announcement_nonce {
-            Some(ref nonce) if self.is_public() => {
-                debug!("Updating remote channel announcement nonce: {:?}", nonce);
-                self.update_remote_channel_announcement_nonce(nonce);
-            }
-            None if !self.is_public() => {}
-            _ => {
-                return Err(ProcessingChannelError::InvalidParameter(format!(
-                    "Must/Mustn't send announcement nonce if channel is public/private, nonce {:?}, channel is public: {}",
-                    &accept_channel.channel_announcement_nonce, self.is_public()
-                )));
-            }
+        if let Some(ref nonce) = accept_channel.channel_announcement_nonce {
+            debug!("Updating remote channel announcement nonce: {:?}", nonce);
+            self.update_remote_channel_announcement_nonce(nonce);
         }
         debug!(
             "Successfully processed AcceptChannelV2 message {:?}",

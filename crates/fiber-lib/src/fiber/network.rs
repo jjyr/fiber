@@ -3543,13 +3543,13 @@ where
             command @ (FiberActorCommand::SendFiberMessage(..)
             | FiberActorCommand::ActivateInProcessPeer(..)
             | FiberActorCommand::DisconnectPeerForChannelOverflow(..)) => Box::pin(
-                Self::handle_network_peer_and_message_command(state, command),
+                Self::handle_network_peer_and_message_command(myself, state, command),
             ),
             #[cfg(test)]
             command @ FiberActorCommand::Test(crate::tests::TestCommand::ReleaseHeldMessages(
                 ..,
             )) => Box::pin(Self::handle_network_peer_and_message_command(
-                state, command,
+                myself, state, command,
             )),
             command @ (FiberActorCommand::CheckChannels
             | FiberActorCommand::OpenChannel(..)
@@ -3596,6 +3596,7 @@ where
     }
 
     async fn handle_network_peer_and_message_command(
+        myself: FiberActorRef,
         state: &mut FiberActorState<S, C>,
         command: FiberActorCommand,
     ) -> crate::Result<()> {
@@ -3640,11 +3641,64 @@ where
                 if !state.peer_channel_index.has_channel(&pubkey, &channel_id) {
                     return Ok(());
                 }
-                if let Some(peer) = state.in_process_peers.get(&pubkey) {
-                    let _ = peer.actor.send_message(FiberActorMessage::new_command(
-                        FiberActorCommand::UnregisterInProcessPeer(state.get_public_key()),
+                if let Some((remote_actor, remote_features)) = state
+                    .in_process_peers
+                    .get(&pubkey)
+                    .map(|peer| (peer.actor.clone(), peer.features.clone()))
+                {
+                    let local_pubkey = state.get_public_key();
+                    let local_features = state.features.clone();
+                    let _ = remote_actor.send_message(FiberActorMessage::new_command(
+                        FiberActorCommand::UnregisterInProcessPeer(local_pubkey),
                     ));
                     state.disconnect_in_process_peer(pubkey);
+                    // Re-register and re-activate co-located in-process peers after a brief
+                    // backoff so channel overflow disconnects flush the pending queue without
+                    // permanently deadlocking hosted LSP tenants.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let local_actor = myself.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            if local_actor.get_status() >= ractor::ActorStatus::Stopping
+                                || remote_actor.get_status() >= ractor::ActorStatus::Stopping
+                            {
+                                return;
+                            }
+                            let _ = ractor::call!(local_actor, |reply| {
+                                FiberActorMessage::new_command(
+                                    FiberActorCommand::RegisterInProcessPeer {
+                                        pubkey,
+                                        actor: remote_actor.clone(),
+                                        features: remote_features,
+                                        reply,
+                                    },
+                                )
+                            });
+                            let _ = ractor::call!(remote_actor, |reply| {
+                                FiberActorMessage::new_command(
+                                    FiberActorCommand::RegisterInProcessPeer {
+                                        pubkey: local_pubkey,
+                                        actor: local_actor.clone(),
+                                        features: local_features,
+                                        reply,
+                                    },
+                                )
+                            });
+                            let _ = ractor::call!(local_actor, |reply| {
+                                FiberActorMessage::new_command(
+                                    FiberActorCommand::ActivateInProcessPeer(pubkey, reply),
+                                )
+                            });
+                            let _ = ractor::call!(remote_actor, |reply| {
+                                FiberActorMessage::new_command(
+                                    FiberActorCommand::ActivateInProcessPeer(local_pubkey, reply),
+                                )
+                            });
+                        });
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = (myself, local_features);
                 }
                 if let Some(peer) = state.p2p_peers.get(&pubkey) {
                     Box::pin(peer.control.disconnect(peer.session_id)).await?;
@@ -5473,7 +5527,12 @@ where
                                     self.store
                                         .get_channel_state_by_outpoint(outpoint)
                                         .is_none_or(|ch| {
-                                            ch.is_closed() && !ch.owns_payment_attempt(attempt)
+                                            (ch.is_closed()
+                                                || matches!(
+                                                    ch.state,
+                                                    ChannelState::ShuttingDown(_)
+                                                ))
+                                                && !ch.owns_payment_attempt(attempt)
                                         })
                                 })
                                 .unwrap_or(true);

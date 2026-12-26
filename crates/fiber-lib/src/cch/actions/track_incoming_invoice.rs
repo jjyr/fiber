@@ -6,9 +6,11 @@ use crate::cch::{
         ActionExecutor,
     },
     actor::CchState,
-    trackers::LndTrackerMessage,
+    cch_fiber_agent::CchFiberAgentRef,
+    trackers::{CchTrackingEvent, InvoiceSource, LndTrackerMessage},
     CchMessage, CchOrderStore,
 };
+use crate::invoice::CkbInvoiceStatus;
 use anyhow::Result;
 use fiber_types::{CchOrder, Hash256};
 
@@ -19,11 +21,40 @@ pub struct TrackLightningIncomingInvoiceExecutor {
     lnd_tracker_ref: ActorRef<LndTrackerMessage>,
 }
 
+pub struct TrackFiberIncomingInvoiceExecutor {
+    payment_hash: Hash256,
+    cch_actor_ref: ActorRef<CchMessage>,
+    fiber_agent_ref: CchFiberAgentRef,
+}
+
 #[async_trait::async_trait]
 impl ActionExecutor for TrackLightningIncomingInvoiceExecutor {
     async fn execute(self: Box<Self>) -> Result<()> {
         self.lnd_tracker_ref
             .send_message(LndTrackerMessage::TrackInvoice(self.payment_hash))?;
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl ActionExecutor for TrackFiberIncomingInvoiceExecutor {
+    async fn execute(self: Box<Self>) -> Result<()> {
+        if let Some(info) = self
+            .fiber_agent_ref
+            .call_get_invoice(self.payment_hash)
+            .await?
+        {
+            if info.status != CkbInvoiceStatus::Open {
+                self.cch_actor_ref.send_message(CchMessage::TrackingEvent(
+                    CchTrackingEvent::InvoiceChanged {
+                        payment_hash: self.payment_hash,
+                        source: InvoiceSource::Fiber,
+                        status: info.status,
+                        failure_reason: None,
+                    },
+                ))?;
+            }
+        }
         Ok(())
     }
 }
@@ -36,7 +67,7 @@ impl TrackIncomingInvoiceDispatcher {
 
     pub fn dispatch<S: CchOrderStore>(
         state: &CchState<S>,
-        _cch_actor_ref: &ActorRef<CchMessage>,
+        cch_actor_ref: &ActorRef<CchMessage>,
         order: &CchOrder,
         _retry_count: u32,
     ) -> Option<Box<dyn ActionExecutor>> {
@@ -45,8 +76,11 @@ impl TrackIncomingInvoiceDispatcher {
         }
 
         match dispatch_invoice_handler(order) {
-            // `CchActor` will track all fiber invoices, so there's nothing to do here to track a single invoice.
-            InvoiceHandlerType::Fiber => None,
+            InvoiceHandlerType::Fiber => Some(Box::new(TrackFiberIncomingInvoiceExecutor {
+                payment_hash: order.payment_hash,
+                cch_actor_ref: cch_actor_ref.clone(),
+                fiber_agent_ref: state.fiber_agent_ref.clone(),
+            })),
             InvoiceHandlerType::Lightning => {
                 Some(Box::new(TrackLightningIncomingInvoiceExecutor {
                     payment_hash: order.payment_hash,
