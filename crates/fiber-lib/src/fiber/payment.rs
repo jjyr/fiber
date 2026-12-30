@@ -1028,17 +1028,16 @@ pub struct PaymentActorState {
     init_command: Option<PaymentActorMessage>,
     last_error_packet: Option<TlcErrPacket>,
 
-    // the number of pending retrying send payments, we track it for
-    // set retry delay dynamically, pending too many payments may have a negative impact
-    // on the node performance, which in worst case may lead node not response revoke_and_ack
-    // in expected time, and then the peer will disconnect us.
+    // Monotonic retry count used for backoff delay (`retry_count * 20ms`).
     retry_send_payment_count: usize,
+    // Number of currently armed `RetrySendPayment` timers that have not yet fired.
+    pending_retry_timers: usize,
     // Deduplicate only replayed on-chain removal notifications in this actor lifetime.
     // A fresh actor must be able to recover a persisted retry whose timer was lost.
     processed_onchain_removals: HashSet<(Hash256, fiber_types::TLCId)>,
     // A fresh actor must re-arm a persisted retry, but duplicate receipts must not add timers.
     processed_closed_adds: HashSet<(Hash256, u64)>,
-    // Startup must not race an outbox callback's already-scheduled retry.
+    // Attempt IDs with a currently armed `RetrySendPayment(Some(id))` timer.
     attempts_with_retry_work: HashSet<u64>,
     // Network admission only queues AddTlc in the channel mailbox. Until its
     // result arrives, the channel's persisted state may not own the attempt yet.
@@ -1057,6 +1056,7 @@ impl PaymentActorState {
             init_command: Some(init_command),
             last_error_packet: None,
             retry_send_payment_count: 0,
+            pending_retry_timers: 0,
             processed_onchain_removals: HashSet::new(),
             processed_closed_adds: HashSet::new(),
             attempts_with_retry_work: HashSet::new(),
@@ -1282,13 +1282,17 @@ where
                 }
             }
             PaymentActorMessage::ResumeAfterClosedChannel(attempt_id) => {
-                if state.attempts_with_retry_work.insert(attempt_id) {
+                if !state.attempts_with_retry_work.contains(&attempt_id) {
                     let _ = self
                         .resume_payment_session(myself.clone(), state, Some(attempt_id))
                         .await;
                 }
             }
             PaymentActorMessage::RetrySendPayment(attempt_id) => {
+                state.pending_retry_timers = state.pending_retry_timers.saturating_sub(1);
+                if let Some(id) = attempt_id {
+                    state.attempts_with_retry_work.remove(&id);
+                }
                 let _ = self
                     .resume_payment_session(myself.clone(), state, attempt_id)
                     .await;
@@ -1436,7 +1440,7 @@ where
 
                 // Durable admissions still await AddTlcResult or closed-Add completion,
                 // or a scheduled retry timer is already armed.
-                if !state.pending_add_results.is_empty() || state.retry_send_payment_count > 0 {
+                if !state.pending_add_results.is_empty() || state.pending_retry_timers > 0 {
                     return;
                 }
                 // Re-arm any orphaned unowned Retrying attempt whose timer was lost across crash.
@@ -2264,7 +2268,6 @@ where
         if state.pending_add_results.contains(&attempt_id) {
             return Ok(());
         }
-        state.attempts_with_retry_work.insert(attempt_id);
 
         match self.store.get_attempt(session.session_key(), attempt_id) {
             Some(mut attempt) if attempt.is_retrying() => {
@@ -2769,6 +2772,11 @@ where
         state: &mut PaymentActorState,
         attempt_id: Option<u64>,
     ) {
+        if let Some(id) = attempt_id {
+            if state.attempts_with_retry_work.contains(&id) {
+                return;
+            }
+        }
         // This is a performance tuning result, the basic idea is when there are more pending
         // retrying payment in ractor framework, we will increase the delay time to avoid
         // flooding the network actor with too many retrying payments.
@@ -2776,8 +2784,7 @@ where
             error!("retry_send_payment_count overflow");
             return;
         };
-        state.retry_send_payment_count = next_retry_count;
-        let Ok(retry_count) = u64::try_from(state.retry_send_payment_count) else {
+        let Ok(retry_count) = u64::try_from(next_retry_count) else {
             error!("retry_send_payment_count does not fit into u64");
             return;
         };
@@ -2785,6 +2792,8 @@ where
             error!("retry payment delay overflow");
             return;
         };
+        state.retry_send_payment_count = next_retry_count;
+        state.pending_retry_timers = state.pending_retry_timers.saturating_add(1);
         if let Some(id) = attempt_id {
             state.attempts_with_retry_work.insert(id);
         }

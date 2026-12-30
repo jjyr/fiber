@@ -526,6 +526,7 @@ async fn test_retrying_add_respects_live_owner_but_not_closed_failure_queue() {
     );
     attempt.status = AttemptStatus::Retrying;
     tlc.applied_flags.insert(fiber_types::AppliedFlags::REMOVE);
+    let saved_tlc = tlc.clone();
     source
         .session
         .remove_effects
@@ -569,7 +570,7 @@ async fn test_retrying_add_respects_live_owner_but_not_closed_failure_queue() {
     );
     source.retryable_tlc_operations.clear();
     source.session.remove_effects.clear();
-    a.store.insert_channel_actor_state(source);
+    a.store.insert_channel_actor_state(source.clone());
     attempt.last_error = Some("persisted failure awaiting retry".to_owned());
     a.store.insert_attempt(attempt.clone());
     let (mailbox, task) = Actor::spawn(None, RetryMailbox, ()).await.unwrap();
@@ -592,6 +593,63 @@ async fn test_retrying_add_respects_live_owner_but_not_closed_failure_queue() {
         AttemptStatus::Retrying,
         "startup must not dispatch again while a live callback's retry is scheduled"
     );
+
+    // Regression: if the scheduled RetrySendPayment fires while the channel still owns the
+    // attempt (e.g., before OnChainTlcRemoveCompleted drains `remove_effects`), the deferred
+    // timer must release both `attempts_with_retry_work` and `pending_retry_timers` so neither
+    // periodic recovery nor a subsequent `ResumeAfterClosedChannel` wakeup is permanently blocked.
+    source
+        .session
+        .remove_effects
+        .push((saved_tlc, Some(attempt.tried_times)));
+    a.store.insert_channel_actor_state(source.clone());
+
+    actor
+        .handle_command(
+            mailbox.clone(),
+            &mut state,
+            PaymentActorMessage::RetrySendPayment(Some(attempt.id)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.pending_retry_timers, 0);
+    assert!(!state.attempts_with_retry_work.contains(&attempt.id));
+    assert_eq!(
+        a.store.get_attempt(hash, attempt.id).unwrap().status,
+        AttemptStatus::Retrying,
+        "retry firing while remove_effects still owns the attempt must defer cleanly"
+    );
+
+    // Once `remove_effects` clears, periodic status check must re-arm the orphaned Retrying
+    // attempt even though `retry_send_payment_count > 0`, and `ResumeAfterClosedChannel` must
+    // not be swallowed once no timer is armed.
+    source.session.remove_effects.clear();
+    a.store.insert_channel_actor_state(source);
+    actor.handle_check_payment_status(mailbox.clone(), &mut state);
+    assert_eq!(
+        state.pending_retry_timers, 1,
+        "periodic check must re-arm an orphaned Retrying attempt when no retry timer is pending"
+    );
+    assert!(state.attempts_with_retry_work.contains(&attempt.id));
+
+    // Clear the re-armed timer to verify `ResumeAfterClosedChannel` now actually dispatches
+    // (failing with no route on the closed/empty graph rather than being silently ignored).
+    state.pending_retry_timers = 0;
+    state.attempts_with_retry_work.clear();
+    actor
+        .handle_command(
+            mailbox.clone(),
+            &mut state,
+            PaymentActorMessage::ResumeAfterClosedChannel(attempt.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        a.store.get_attempt(hash, attempt.id).unwrap().status,
+        AttemptStatus::Failed,
+        "ResumeAfterClosedChannel must not be swallowed after a prior RetrySendPayment deferred"
+    );
+
     mailbox.stop(None);
     task.await.unwrap();
 }
